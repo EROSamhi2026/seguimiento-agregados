@@ -334,7 +334,9 @@
     var an = res[CATALOGOS.length];
     if (an.error) throw an.error;
     state.anios = an.data.map(function (x) { return x.anio; });
-    if (state.anios.indexOf(anioActual()) < 0) state.anios.unshift(anioActual());
+    for (var y = 2025; y <= anioActual(); y++) {
+      if (state.anios.indexOf(y) < 0) state.anios.push(y);
+    }
     state.anios.sort(function (a, b) { return b - a; });
     document.dispatchEvent(new CustomEvent('catalogos'));
   }
@@ -1489,7 +1491,7 @@
 
   // Armo la pantalla de Consulta: encabezados ordenables, filtros, paginación, exportar y acciones por renglón.
   function iniciarConsulta() {
-    Q.anio = anioActual();
+    Q.anio = null;
     // Encabezados ordenables
     $('#grid-head').innerHTML = '<th class="c-sel"><input type="checkbox" id="sel-all" title="Seleccionar los de esta página" aria-label="Seleccionar todos los de esta página"></th>' + COLS.map(function (c) {
       return '<th class="' + (c.cls || '') + '" data-k="' + c.k + '"><button type="button">' + c.t + ' <span class="sort">↕</span></button></th>';
