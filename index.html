@@ -175,6 +175,7 @@
                 <input id="f-q" class="field" type="search" placeholder="Buscar NUR, CPT, descripción o contrarrecibo" autocomplete="off" />
               </div>
               <div><label class="label" for="f-anio">Año surtido</label><select id="f-anio" class="field"></select></div>
+              <div><label class="label" for="f-mes">Mes</label><select id="f-mes" class="field"></select></div>
               <div><label class="label">Cliente</label><div class="combo" data-filter="cliente_id" data-catalog="clientes"></div></div>
               <div><label class="label">Proveedor</label><div class="combo" data-filter="proveedor_id" data-catalog="proveedores"></div></div>
               <div><label class="label" for="f-estatus">Estatus</label>
@@ -277,6 +278,10 @@
                   <h2 class="card-title" id="cat-title">Catálogo</h2>
                   <p class="card-hint">Lo que des de alta aquí aparece en las listas del formulario. Nada se borra: desactiva lo que ya no se use.</p>
                 </div>
+                <div class="seg" role="tablist" aria-label="Modo de alta en catálogo">
+                  <button class="seg-btn" type="button" role="tab" data-cat-modo="uno" aria-selected="true">Uno por uno</button>
+                  <button class="seg-btn" type="button" role="tab" data-cat-modo="masivo" aria-selected="false">Carga masiva</button>
+                </div>
               </div>
               <form class="cat-add mt-16" id="cat-add">
                 <label class="sr-only" for="cat-new">Nombre nuevo</label>
@@ -284,6 +289,7 @@
                 <button class="btn-primary" type="submit"><svg><use href="#i-plus"/></svg>Dar de alta</button>
               </form>
               <div id="cat-dup" class="notice warn mt-8" hidden></div>
+              <div id="cat-masivo" class="mt-16" hidden></div>
               <div class="search mt-12">
                 <label class="sr-only" for="cat-q">Buscar en el catálogo</label>
                 <svg><use href="#i-search"/></svg>
@@ -338,9 +344,10 @@
   <template id="tpl-form">
     <form class="form-grid" novalidate autocomplete="off">
       <div class="form-section">Servicio</div>
-      <div class="col-3" data-wrap="anio_surtido"><label class="label">Año surtido <span class="req">*</span></label><select class="field" data-f="anio_surtido"></select></div>
+      <div class="col-2" data-wrap="anio_surtido"><label class="label">Año surtido <span class="req">*</span></label><select class="field" data-f="anio_surtido"></select></div>
+      <div class="col-2" data-wrap="mes_surtido"><label class="label">Mes surtido</label><select class="field" data-f="mes_surtido"></select></div>
       <div class="col-3" data-wrap="cliente_id"><label class="label">Cliente <span class="req">*</span></label><div class="combo" data-f="cliente_id" data-catalog="clientes" data-add="1"></div></div>
-      <div class="col-6" data-wrap="proveedor_id"><label class="label">Proveedor <span class="req">*</span></label><div class="combo" data-f="proveedor_id" data-catalog="proveedores" data-add="1"></div></div>
+      <div class="col-5" data-wrap="proveedor_id"><label class="label">Proveedor <span class="req">*</span></label><div class="combo" data-f="proveedor_id" data-catalog="proveedores" data-add="1"></div></div>
 
       <div class="col-4" data-wrap="tipo_servicio_id"><label class="label">Tipo de servicio <span class="req">*</span></label>
         <div class="field-wrap ac"><input class="field ac-input" data-f="tipo_servicio" placeholder="Escribe y presiona Enter" spellcheck="false" /></div>

@@ -45,6 +45,15 @@
   var ESTATUS = { PEND: 'PENDIENTE', CARG: 'CARGADO', ACL: 'ACLARACIÓN SERVICIO NO BRINDADO' };
   var OPS = { OK: 'COMPLETADO', TIEMPO: 'EN TIEMPO', CAMBIO: 'CAMBIO DE ESTATUS OPERACIONES' };
   var MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+  function nombreMes(m) {
+    var n = +m;
+    if (!Number.isInteger(n) || n < 1 || n > 12) return '';
+    return MESES[n - 1].charAt(0).toUpperCase() + MESES[n - 1].slice(1);
+  }
+  function esTipoFarmacia(nombre) {
+    var n = norm(nombre);
+    return n.indexOf('MEDICAMENTO') >= 0 || n.indexOf('FARMACIA') >= 0;
+  }
 
   function $(sel, root) { return (root || document).querySelector(sel); }
   function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
@@ -402,6 +411,7 @@
         '</div>' +
         '<table>' +
           fila('Año surtido', esc(x.anio_surtido)) +
+          (x.mes_surtido ? fila('Mes surtido', esc(nombreMes(x.mes_surtido))) : '') +
           fila('Cliente', esc(x.cliente)) +
           fila('Proveedor', esc(x.proveedor)) +
           fila('Contrarrecibo', '<span class="mono">' + esc(x.contrarrecibo || '—') + '</span>') +
@@ -552,9 +562,13 @@
     function opciones(q) {
       var nq = norm(q);
       var lista = state.cat[cat].filter(function (x) { return x.activo || x.id === valor || opts.includeInactive; });
-      if (nq) {
-        lista = lista.filter(function (x) { return norm(x.nombre).indexOf(nq) >= 0; })
-          .sort(function (a, b) { return (norm(b.nombre).indexOf(nq) === 0) - (norm(a.nombre).indexOf(nq) === 0) || a.nombre.localeCompare(b.nombre); });
+    if (nq) {
+        lista = lista.filter(function (x) {
+          if (norm(x.nombre).indexOf(nq) >= 0) return true;
+          return cat === 'proveedores' && equivalentesProveedor(x.nombre).some(function (al) { return norm(al).indexOf(nq) >= 0; });
+        }).sort(function (a, b) {
+          return (norm(b.nombre).indexOf(nq) === 0) - (norm(a.nombre).indexOf(nq) === 0) || a.nombre.localeCompare(b.nombre);
+        });
       }
       if (opts.emptyLabel && !nq) lista = [{ id: null, nombre: opts.emptyLabel, activo: true }].concat(lista);
       return lista;
@@ -573,8 +587,12 @@
         lista = opciones(q);
         if (activo >= lista.length) activo = Math.max(0, lista.length - 1);
         ul.innerHTML = lista.length ? lista.map(function (x, i) {
+          var alHit = (cat === 'proveedores' && limpiar(q) && norm(x.nombre).indexOf(norm(q)) < 0)
+            ? equivalentesProveedor(x.nombre).filter(function (al) { return norm(al).indexOf(norm(q)) >= 0; })[0] : '';
           return '<li role="option" data-i="' + i + '" aria-selected="' + (x.id === valor) + '" class="' + (i === activo ? 'active' : '') + '">' +
-            resaltar(x.nombre, x.id == null ? '' : q) + (x.activo ? '' : ' <span class="badge neutral plain">inactivo</span>') + '</li>';
+            resaltar(x.nombre, x.id == null ? '' : q) +
+            (alHit ? ' <span class="badge info plain">alias: ' + esc(alHit) + '</span>' : '') +
+            (x.activo ? '' : ' <span class="badge neutral plain">inactivo</span>') + '</li>';
         }).join('') : '<li class="none">Sin coincidencias</li>';
         if (foot) {
           var exacto = state.cat[cat].some(function (x) { return norm(x.nombre) === norm(q); });
@@ -601,13 +619,13 @@
       });
       if (foot) $('button', foot).addEventListener('click', async function () {
         var nombre = limpiar(input.value).toUpperCase();
-        var par = parecidos(cat, nombre).filter(function (x) { return norm(x.nombre) !== norm(nombre); });
+        var par = similaresCatalogo(cat, nombre).filter(function (x) { return norm(x.nombre) !== norm(nombre); });
         cerrarPop();
-        if (par.length) {
-          var ok = await confirmar('¿Dar de alta “' + nombre + '”?',
-            '<div class="notice warn">' + icon('i-alert') + '<span>Ya existen nombres parecidos: <b>' + par.slice(0, 5).map(function (x) { return esc(x.nombre); }).join('</b>, <b>') + '</b>. Si es el mismo, cancela y elígelo de la lista.</span></div>', 'Dar de alta');
-          if (!ok) { btn.focus(); return; }
-        }
+        var msg = par.length
+          ? '<div class="notice warn">' + icon('i-alert') + '<span>Ya existen nombres similares: <b>' + par.slice(0, 5).map(function (x) { return esc(x.nombre); }).join('</b>, <b>') + '</b>. Si es el mismo, cancela y elígelo de la lista.</span></div>'
+          : '<p class="card-hint">Se agregará como nuevo registro en el catálogo para todos los usuarios.</p>';
+        var ok = await confirmar('¿Autorizar alta de “' + nombre + '”?', msg, 'Autorizar y dar de alta');
+        if (!ok) { btn.focus(); return; }
         try {
           var nuevo = await altaCatalogo(cat, nombre);
           valor = nuevo.id; pintar(); btn.focus();
@@ -634,6 +652,85 @@
     return {
       get: function () { return valor; },
       set: function (v) { valor = v == null ? null : v; pintar(); },
+      focus: function () { btn.focus(); },
+      el: btn
+    };
+  }
+
+  // Selector múltiple con búsqueda y casillas (para filtrar varios tipos de servicio a la vez).
+  function ComboMulti(host, opts) {
+    var valores = Array.isArray(opts.value) ? opts.value.slice() : [];
+    var cat = opts.catalog;
+    host.innerHTML = '<button type="button" class="combo-btn" aria-haspopup="listbox" aria-expanded="false">' +
+      '<span class="value"></span>' + icon('i-chev') + '</button>';
+    var btn = host.firstChild, label = btn.firstChild;
+
+    function pintar() {
+      var nombres = valores.map(function (id) { return state.byId[cat][id] ? state.byId[cat][id].nombre : ''; }).filter(Boolean);
+      if (!nombres.length) {
+        label.textContent = opts.emptyLabel || 'Todos';
+        label.classList.toggle('placeholder', !opts.emptyLabel);
+      } else if (nombres.length === 1) {
+        label.textContent = nombres[0];
+        label.classList.remove('placeholder');
+      } else {
+        label.textContent = nombres.length + ' seleccionados';
+        label.classList.remove('placeholder');
+      }
+      btn.title = nombres.join(', ');
+    }
+    function abrir() {
+      if (popAbierto && popAbierto.pop._host === host) return;
+      var pop = document.createElement('div');
+      pop._host = host;
+      pop.className = 'pop';
+      pop.innerHTML = '<div class="pop-search"><input class="field" placeholder="Buscar…" aria-label="Buscar" autocomplete="off" spellcheck="false" /></div>' +
+        '<ul class="pop-list" role="listbox"></ul>' +
+        '<div class="pop-foot" hidden><button type="button">' + icon('i-x') + '<span>Limpiar selección</span></button></div>';
+      var input = $('input', pop), ul = $('ul', pop), foot = $('.pop-foot', pop);
+
+      function render() {
+        var nq = norm(input.value);
+        var lista = state.cat[cat].filter(function (x) { return (x.activo || opts.includeInactive || valores.indexOf(x.id) >= 0) && (!nq || norm(x.nombre).indexOf(nq) >= 0); });
+        ul.innerHTML = lista.length ? lista.map(function (x) {
+          var chk = valores.indexOf(x.id) >= 0;
+          return '<li role="option" data-id="' + x.id + '" aria-selected="' + chk + '">' +
+            '<label style="display:flex;align-items:center;gap:8px;width:100%;cursor:pointer">' +
+              '<input type="checkbox"' + (chk ? ' checked' : '') + ' style="accent-color:var(--accent);pointer-events:none" />' +
+              '<span>' + resaltar(x.nombre, input.value) + (x.activo ? '' : ' <span class="badge neutral plain">inactivo</span>') + '</span>' +
+            '</label></li>';
+        }).join('') : '<li class="none">Sin coincidencias</li>';
+        foot.hidden = !valores.length;
+        if (popAbierto) popAbierto.recolocar();
+      }
+      ul.addEventListener('mousedown', function (e) { e.preventDefault(); });
+      ul.addEventListener('click', function (e) {
+        var li = e.target.closest('li[data-id]'); if (!li) return;
+        var id = +li.dataset.id, idx = valores.indexOf(id);
+        if (idx >= 0) valores.splice(idx, 1); else valores.push(id);
+        pintar(); render();
+        if (opts.onChange) opts.onChange(valores.slice());
+      });
+      $('button', foot).addEventListener('click', function () {
+        valores = []; pintar(); render();
+        if (opts.onChange) opts.onChange([]);
+      });
+      input.addEventListener('input', render);
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cerrarPop(); btn.focus(); }
+      });
+      abrirPop(btn, pop, { minWidth: 280 }, function () { btn.setAttribute('aria-expanded', 'false'); host.classList.remove('open'); });
+      btn.setAttribute('aria-expanded', 'true');
+      host.classList.add('open');
+      render();
+      input.focus();
+    }
+    btn.addEventListener('click', function () { if (host.classList.contains('open')) cerrarPop(); else abrir(); });
+    document.addEventListener('catalogos', pintar);
+    pintar();
+    return {
+      get: function () { return valores.slice(); },
+      set: function (v) { valores = Array.isArray(v) ? v.slice() : []; pintar(); },
       focus: function () { btn.focus(); },
       el: btn
     };
@@ -967,7 +1064,6 @@
         inp.placeholder = 'Se llena con el CPT';
         if (lbl) lbl.insertAdjacentHTML('beforeend', '<span class="auto-tag">Automático</span>');
       });
-      var hintTipo = $('.ac-hint', w('tipo_servicio_id')); if (hintTipo) hintTipo.remove();
       $('[data-f="cpt"]', form).placeholder = 'Escribe el CPT';
     }
     contenedor.appendChild(form);
@@ -1003,6 +1099,22 @@
     }
     pintarAnios();
 
+    // --- Mes surtido (únicamente visible para Farmacia / Medicamento Costo Fijo)
+    var selMesForm = campo('mes_surtido');
+    if (selMesForm) {
+      selMesForm.innerHTML = '<option value="">—</option>' + MESES.map(function (m, i) {
+        return '<option value="' + (i + 1) + '">' + nombreMes(i + 1) + '</option>';
+      }).join('');
+      selMesForm.value = reg && reg.mes_surtido ? String(reg.mes_surtido) : '';
+    }
+    function actualizarMesVisibilidad() {
+      var wMes = wrap('mes_surtido');
+      if (!wMes) return;
+      var mostrar = esTipoFarmacia(inTipo ? inTipo.value : '');
+      wMes.hidden = !mostrar;
+      if (!mostrar && selMesForm) selMesForm.value = '';
+    }
+
     // --- Listas seleccionables
     var combos = {};
     var comboKeys = modo === 'nuevo' ? ['cliente_id', 'proveedor_id'] : ['cliente_id', 'proveedor_id', 'solicitante_id'];
@@ -1028,6 +1140,8 @@
     var inTipo = campo('tipo_servicio');
     var tipoId = reg ? reg.tipo_servicio_id : null;
     if (reg) inTipo.value = nombreDe('tipos_servicio', tipoId);
+    actualizarMesVisibilidad();
+    inTipo.addEventListener('input', actualizarMesVisibilidad);
     var acHint = $('.ac-hint', wrap('tipo_servicio_id')) || document.createElement('p');
     var acHintTxt = acHint.innerHTML;
     // Aviso cuando el tipo escrito no existe y ofrezco darlo de alta (modo sin catálogo).
@@ -1035,21 +1149,22 @@
       if (!txt) { acHint.innerHTML = acHintTxt; return; }
       acHint.innerHTML = '“' + esc(txt.toUpperCase()) + '” no está en el catálogo. <button type="button" class="linkish">Dar de alta</button>';
       $('button', acHint).onclick = async function () {
-        var par = parecidos('tipos_servicio', txt).filter(function (x) { return norm(x.nombre) !== norm(txt); });
-        if (par.length) {
-          var ok = await confirmar('¿Dar de alta “' + txt.toUpperCase() + '”?', '<div class="notice warn">' + icon('i-alert') + '<span>Ya existen tipos parecidos: <b>' + par.map(function (x) { return esc(x.nombre); }).join('</b>, <b>') + '</b>.</span></div>', 'Dar de alta');
-          if (!ok) return;
-        }
+        var par = similaresCatalogo('tipos_servicio', txt).filter(function (x) { return norm(x.nombre) !== norm(txt); });
+        var msg = par.length
+          ? '<div class="notice warn">' + icon('i-alert') + '<span>Ya existen tipos similares: <b>' + par.slice(0, 5).map(function (x) { return esc(x.nombre); }).join('</b>, <b>') + '</b>.</span></div>'
+          : '<p class="card-hint">Se agregará al catálogo de tipos de servicio.</p>';
+        var ok = await confirmar('¿Autorizar alta de “' + txt.toUpperCase() + '”?', msg, 'Autorizar y dar de alta');
+        if (!ok) return;
         try { var n = await altaCatalogo('tipos_servicio', txt); inTipo.value = n.nombre; tipoId = n.id; acHint.innerHTML = acHintTxt; validar(); }
         catch (e) { toast('bad', 'No se pudo dar de alta', mensajeError(e)); }
       };
     }
-    if (!modoCat) AutoExcel(inTipo, {
+    AutoExcel(inTipo, {
       items: function () { return state.cat.tipos_servicio.filter(function (x) { return x.activo || x.id === tipoId; }); },
-      onType: function () { tipoId = null; acHint.innerHTML = acHintTxt; },
-      onCommit: function (x) { tipoId = x.id; tocado.tipo_servicio_id = true; acHint.innerHTML = acHintTxt; validar(); },
-      onUnknown: function (txt) { tocado.tipo_servicio_id = true; tipoDesconocido(txt); validar(); },
-      onBlurUnknown: function (txt) { tocado.tipo_servicio_id = true; tipoDesconocido(txt); validar(); }
+      onType: function () { if (inTipo.readOnly) return; tipoId = null; acHint.innerHTML = acHintTxt; actualizarMesVisibilidad(); },
+      onCommit: function (x) { if (inTipo.readOnly) return; tipoId = x.id; tocado.tipo_servicio_id = true; acHint.innerHTML = acHintTxt; actualizarMesVisibilidad(); validar(); },
+      onUnknown: function (txt) { if (inTipo.readOnly) return; tocado.tipo_servicio_id = true; tipoDesconocido(txt); actualizarMesVisibilidad(); validar(); },
+      onBlurUnknown: function (txt) { if (inTipo.readOnly) return; tocado.tipo_servicio_id = true; tipoDesconocido(txt); actualizarMesVisibilidad(); validar(); }
     });
 
     // --- Textos
@@ -1185,10 +1300,35 @@
     };
     // Escapo % y _ para buscar el CPT exacto en el catálogo.
     function escLike(v) { return v.replace(/[\\%_]/g, function (c) { return '\\' + c; }); }
+    // Bloquea o desbloquea tipo y descripción (para CPT fuera de catálogo como Farmacia).
+    function bloquearAuto(on) {
+      if (!modoCat) return;
+      ['tipo_servicio_id', 'descripcion'].forEach(function (n) {
+        var box = wrap(n), inp = $('input', box), tag = $('.auto-tag', box);
+        box.classList.toggle('campo-auto', on);
+        inp.readOnly = on;
+        inp.tabIndex = on ? -1 : 0;
+        if (tag) tag.hidden = !on;
+      });
+      if (on) {
+        inTipo.placeholder = 'Se llena con el CPT';
+        inDesc.placeholder = 'Se llena con el CPT';
+        inDesc.removeAttribute('maxlength');
+      } else {
+        inTipo.placeholder = 'Escribe (ej. MEDICAMENTO COSTO FIJO) y Enter';
+        inDesc.placeholder = 'Descripción del medicamento o servicio';
+        inDesc.maxLength = 400;
+      }
+      var hintT = $('.ac-hint', wrap('tipo_servicio_id'));
+      if (hintT) hintT.hidden = on;
+    }
+    if (modoCat) bloquearAuto(true);
+
     // Limpio tipo y descripción automáticos.
-    function vaciarAuto() { tipoId = null; inTipo.value = ''; inDesc.value = ''; }
+    function vaciarAuto() { tipoId = null; inTipo.value = ''; inDesc.value = ''; bloquearAuto(true); actualizarMesVisibilidad(); }
     // Lleno tipo y descripción con lo que regresó el catálogo (y doy de alta el tipo si no existía).
     async function aplicarFila(f, origen) {
+      bloquearAuto(true);
       inDesc.value = limpiar(f.descripcion).toUpperCase();
       var nombreTipo = limpiar(f.tipo_servicio).toUpperCase();
       var t = state.cat.tipos_servicio.filter(function (x) { return norm(x.nombre) === norm(nombreTipo); })[0];
@@ -1197,6 +1337,7 @@
         catch (e) { cpt.error = 'No se pudo registrar el tipo “' + nombreTipo + '”: ' + mensajeError(e); vaciarAuto(); return; }
       }
       tipoId = t.id; inTipo.value = t.nombre;
+      actualizarMesVisibilidad();
       quitarNota('cpt');
       if (origen === 'historial') nota('cpt', 'warn', 'No está en el catálogo; se usaron los datos de un registro anterior con este CPT.');
     }
@@ -1250,7 +1391,8 @@
         if (!h.error && h.data.length) {
           await aplicarFila({ descripcion: h.data[0].descripcion, tipo_servicio: nombreDe('tipos_servicio', h.data[0].tipo_servicio_id) }, 'historial');
         } else {
-          cpt.error = 'Este CPT no existe en el catálogo de procedimientos.';
+          bloquearAuto(false);
+          nota('cpt', 'info', 'No está en el catálogo de CPT (ej. Medicamento Costo Fijo): captura el tipo de servicio y la descripción manualmente.');
         }
       }
       if (mio !== cpt.pedido) return;
@@ -1294,7 +1436,7 @@
       if (!combos.cliente_id.get()) e.cliente_id = 'Elige el cliente.';
       if (!combos.proveedor_id.get()) e.proveedor_id = 'Elige el proveedor.';
       if (combos.solicitante_id && !combos.solicitante_id.get()) e.solicitante_id = 'Elige quién lo solicita.';
-      if (!tipoId) e.tipo_servicio_id = modoCat ? 'Se llena al capturar un CPT válido.' : (limpiar(inTipo.value) ? 'Elige un tipo de la lista (o dalo de alta).' : 'Escribe el tipo de servicio.');
+      if (!tipoId) e.tipo_servicio_id = (modoCat && inTipo.readOnly) ? 'Se llena al capturar un CPT válido.' : (limpiar(inTipo.value) ? 'Elige un tipo de la lista (o dalo de alta).' : 'Escribe el tipo de servicio.');
       var contra = limpiar(inContra.value);
       var contraOpcional = reg && reg.origen === 'EXCEL_2026' && !original.contrarrecibo;
       if (!contra && !contraOpcional) e.contrarrecibo = 'Escribe el contrarrecibo.';
@@ -1304,7 +1446,7 @@
       else if (!/^\d+$/.test(nur) && !(reg && nur === original.nur)) e.nur = 'Solo números.';
       if (!limpiar(inCpt.value)) e.cpt = 'Escribe el CPT.';
       else if (modoCat && cpt.error) e.cpt = cpt.error;
-      if (!limpiar(inDesc.value)) e.descripcion = modoCat ? 'Se llena al capturar un CPT válido.' : 'Escribe la descripción.';
+      if (!limpiar(inDesc.value)) e.descripcion = (modoCat && inDesc.readOnly) ? 'Se llena al capturar un CPT válido.' : 'Escribe la descripción.';
       var fs = fSol.get();
       if (!fs) e.fecha_solicitud = 'Escribe o elige la fecha.';
       else if (fs === 'invalid') e.fecha_solicitud = 'Fecha no válida. Usa dd/mm/aaaa.';
@@ -1356,7 +1498,7 @@
         if (cpt.promesa) await cpt.promesa;
       }
       // El tipo de servicio se resuelve al salir del campo; si quedó escrito exacto, se toma
-      if (!modoCat && !tipoId) { var ex = state.cat.tipos_servicio.filter(function (x) { return norm(x.nombre) === norm(inTipo.value); })[0]; if (ex) { tipoId = ex.id; inTipo.value = ex.nombre; } }
+      if (!inTipo.readOnly && !tipoId) { var ex = state.cat.tipos_servicio.filter(function (x) { return norm(x.nombre) === norm(inTipo.value); })[0]; if (ex) { tipoId = ex.id; inTipo.value = ex.nombre; } }
       var e = validar(true);
       errBox.hidden = true;
       var claves = Object.keys(e);
@@ -1378,6 +1520,7 @@
       }
       var datos = {
         anio_surtido: +selAnio.value,
+        mes_surtido: (esTipoFarmacia(inTipo.value) && selMesForm && selMesForm.value) ? +selMesForm.value : null,
         cliente_id: combos.cliente_id.get(),
         proveedor_id: combos.proveedor_id.get(),
         solicitante_id: solId,
@@ -1432,7 +1575,7 @@
     function limpiarParaSiguiente() {
       // Se conservan cliente, proveedor, solicitante, tipo, contrarrecibo, año y fecha de solicitud
       inNur.value = ''; inCpt.value = ''; inDesc.value = ''; inNotas.value = '';
-      if (modoCat) { tipoId = null; inTipo.value = ''; cpt.resuelto = ''; cpt.error = null; cpt.opciones = null; }
+      if (modoCat) { tipoId = null; inTipo.value = ''; cpt.resuelto = ''; cpt.error = null; cpt.opciones = null; bloquearAuto(true); actualizarMesVisibilidad(); }
       fCar.set(null); sincronizarEstatus(); selEst.value = ESTATUS.PEND; estatusPrevio = ESTATUS.PEND;
       tocado = {}; intentoGuardar = false;
       ['nur', 'cpt'].forEach(quitarNota);
@@ -1466,6 +1609,7 @@
      ========================================================================= */
   var COLS = [
     { k: 'anio_surtido', t: 'Año', cls: 'c-num' },
+    { k: 'mes_surtido', t: 'Mes', cls: 'c-num' },
     { k: 'cliente', t: 'Cliente' },
     { k: 'proveedor', t: 'Proveedor', cls: 'c-prov' },
     { k: 'contrarrecibo', t: 'Contrarrecibo', cls: 'c-num' },
@@ -1481,7 +1625,7 @@
     { k: 'notas', t: 'Notas', cls: 'c-notes' }
   ];
   var Q = {
-    anio: null, q: '', cliente_id: null, proveedor_id: null, tipo_servicio_id: null, solicitante_id: null,
+    anio: null, mes: null, q: '', cliente_id: null, proveedor_id: null, tipo_servicio_id: [], solicitante_id: null,
     estatus: '', ops: '', desde: null, hasta: null, revision: false, bajas: false,
     orden: 'fecha_solicitud', asc: false, pagina: 0, tam: 50
   };
@@ -1505,6 +1649,13 @@
     pintarFiltroAnios();
     document.addEventListener('catalogos', pintarFiltroAnios);
     $('#f-anio').addEventListener('change', function () { Q.anio = this.value ? +this.value : null; Q.pagina = 0; recargar(); });
+    var selMes = $('#f-mes');
+    if (selMes) {
+      selMes.innerHTML = '<option value="">Todos los meses</option>' + MESES.map(function (m, i) {
+        return '<option value="' + (i + 1) + '">' + m.charAt(0).toUpperCase() + m.slice(1) + '</option>';
+      }).join('');
+      selMes.addEventListener('change', function () { Q.mes = this.value ? +this.value : null; Q.pagina = 0; recargar(); });
+    }
     $('#f-q').addEventListener('input', debounce(function () { Q.q = this.value; Q.pagina = 0; cargarTabla(); }, 300));
     $('#f-estatus').addEventListener('change', function () { Q.estatus = this.value; Q.pagina = 0; cargarTabla(); });
     $('#f-ops').addEventListener('change', function () { Q.ops = this.value; Q.pagina = 0; pintarKpiActivo(); cargarTabla(); });
@@ -1512,7 +1663,11 @@
     $('#f-bajas').addEventListener('change', function () { Q.bajas = this.checked; Q.pagina = 0; cargarTabla(); });
     $$('.combo[data-filter]').forEach(function (host) {
       var k = host.dataset.filter;
-      filtros[k] = Combo(host, { catalog: host.dataset.catalog, emptyLabel: 'Todos', includeInactive: true, onChange: function (v) { Q[k] = v; Q.pagina = 0; cargarTabla(); } });
+      if (k === 'tipo_servicio_id') {
+        filtros[k] = ComboMulti(host, { catalog: host.dataset.catalog, emptyLabel: 'Todos', includeInactive: true, onChange: function (v) { Q[k] = v; Q.pagina = 0; cargarTabla(); } });
+      } else {
+        filtros[k] = Combo(host, { catalog: host.dataset.catalog, emptyLabel: 'Todos', includeInactive: true, onChange: function (v) { Q[k] = v; Q.pagina = 0; cargarTabla(); } });
+      }
     });
     filtros.desde = DateInput($('[data-date="f-desde"]'), { onChange: function (v) { Q.desde = v && v !== 'invalid' ? v : null; Q.pagina = 0; cargarTabla(); } });
     filtros.hasta = DateInput($('[data-date="f-hasta"]'), { onChange: function (v) { Q.hasta = v && v !== 'invalid' ? v : null; Q.pagina = 0; cargarTabla(); } });
@@ -1550,25 +1705,47 @@
   }
   // ¿Hay algún filtro activo? Sirve para mostrar el botón "Limpiar filtros".
   function hayFiltros() {
-    return !!(Q.q || Q.cliente_id || Q.proveedor_id || Q.tipo_servicio_id || Q.solicitante_id || Q.estatus || Q.ops || Q.desde || Q.hasta || Q.revision || Q.bajas);
+    return !!(Q.mes || Q.q || Q.cliente_id || Q.proveedor_id || Q.tipo_servicio_id.length || Q.solicitante_id || Q.estatus || Q.ops || Q.desde || Q.hasta || Q.revision || Q.bajas);
   }
   // Quito todos los filtros de la Consulta.
   function limpiarFiltros() {
-    Q.q = ''; Q.cliente_id = Q.proveedor_id = Q.tipo_servicio_id = Q.solicitante_id = null;
+    Q.mes = null; Q.q = ''; Q.cliente_id = Q.proveedor_id = Q.solicitante_id = null; Q.tipo_servicio_id = [];
     Q.estatus = Q.ops = ''; Q.desde = Q.hasta = null; Q.revision = Q.bajas = false; Q.pagina = 0;
+    if ($('#f-mes')) $('#f-mes').value = '';
     $('#f-q').value = ''; $('#f-estatus').value = ''; $('#f-ops').value = '';
     $('#f-revision').checked = false; $('#f-bajas').checked = false;
-    ['cliente_id', 'proveedor_id', 'tipo_servicio_id', 'solicitante_id'].forEach(function (k) { filtros[k].set(null); });
+    ['cliente_id', 'proveedor_id', 'solicitante_id'].forEach(function (k) { filtros[k].set(null); });
+    filtros.tipo_servicio_id.set([]);
     filtros.desde.set(null); filtros.hasta.set(null);
-    pintarKpiActivo(); cargarTabla();
+    pintarKpiActivo(); recargar();
   }
 
-  // Traduzco los filtros de pantalla a la consulta de Supabase (año, cliente, fechas, búsqueda libre, etc.).
+  function aplicarFiltroMes(q) {
+    if (!Q.mes) return q;
+    var rango = function (a, m) {
+      var ult = new Date(Date.UTC(a, m, 0)).getUTCDate();
+      return { d: a + '-' + pad2(m) + '-01', h: a + '-' + pad2(m) + '-' + pad2(ult) };
+    };
+    if (Q.anio) {
+      var r = rango(Q.anio, Q.mes);
+      return q.or('mes_surtido.eq.' + Q.mes + ',and(mes_surtido.is.null,fecha_solicitud.gte.' + r.d + ',fecha_solicitud.lte.' + r.h + ')');
+    }
+    var anios = state.anios.length ? state.anios : [anioActual()];
+    var porFecha = anios.map(function (a) {
+      var r = rango(a, Q.mes);
+      return 'and(mes_surtido.is.null,fecha_solicitud.gte.' + r.d + ',fecha_solicitud.lte.' + r.h + ')';
+    });
+    return q.or(['mes_surtido.eq.' + Q.mes].concat(porFecha).join(','));
+  }
+
+  // Traduzco los filtros de pantalla a la consulta de Supabase (año, mes, cliente, fechas, búsqueda libre, etc.).
   function aplicarFiltros(q, opts) {
     opts = opts || {};
     if (!Q.bajas) q = q.eq('eliminado', false);
     if (Q.anio) q = q.eq('anio_surtido', Q.anio);
-    ['cliente_id', 'proveedor_id', 'tipo_servicio_id', 'solicitante_id'].forEach(function (k) { if (Q[k]) q = q.eq(k, Q[k]); });
+    q = aplicarFiltroMes(q);
+    ['cliente_id', 'proveedor_id', 'solicitante_id'].forEach(function (k) { if (Q[k]) q = q.eq(k, Q[k]); });
+    if (Q.tipo_servicio_id && Q.tipo_servicio_id.length) q = q.in('tipo_servicio_id', Q.tipo_servicio_id);
     if (Q.estatus) q = q.eq('estatus', Q.estatus);
     if (Q.ops && !opts.sinOps) q = q.eq('estatus_operaciones', Q.ops);
     if (Q.desde) q = q.gte('fecha_solicitud', Q.desde);
@@ -1678,6 +1855,7 @@
       return '<tr data-i="' + i + '" class="' + clases.trim() + '"' + (r.eliminado ? ' title="' + esc('Baja: ' + (r.motivo_baja || '')) + '"' : '') + '>' +
         '<td class="c-sel"><input type="checkbox" data-sel="' + i + '"' + (marcado ? ' checked' : '') + ' aria-label="Seleccionar NUR ' + esc(r.nur) + '"></td>' +
         '<td class="c-num">' + r.anio_surtido + '</td>' +
+        '<td class="c-num">' + (r.mes_surtido ? esc(nombreMes(r.mes_surtido)) : '—') + '</td>' +
         '<td>' + esc(r.cliente) + '</td>' +
         '<td class="c-prov">' + esc(r.proveedor) + '</td>' +
         '<td class="c-num">' + esc(r.contrarrecibo || '') + '</td>' +
@@ -1695,11 +1873,12 @@
     }).join('');
   }
 
-  // Cuento registros del año: total, completados, en tiempo y que requieren actualización (semáforo de arriba).
+  // Cuento registros del año/mes: total, completados, en tiempo y que requieren actualización (semáforo de arriba).
   async function cargarKpis() {
     function cuenta(ops) {
       var q = sb.from('v_agregados').select('id', { count: 'exact', head: true }).eq('eliminado', false);
       if (Q.anio) q = q.eq('anio_surtido', Q.anio);
+      q = aplicarFiltroMes(q);
       if (ops) q = q.eq('estatus_operaciones', ops);
       return q;
     }
@@ -1714,7 +1893,8 @@
     $('#m-ok').style.width = (n[1] / t * 100) + '%';
     $('#m-warn').style.width = (n[2] / t * 100) + '%';
     $('#m-bad').style.width = (n[3] / t * 100) + '%';
-    $$('.kpi-label', $('.kpis'))[0].textContent = Q.anio ? 'Registros ' + Q.anio : 'Registros (todos los años)';
+    var mesNom = Q.mes ? MESES[Q.mes - 1].charAt(0).toUpperCase() + MESES[Q.mes - 1].slice(1) + ' ' : '';
+    $$('.kpi-label', $('.kpis'))[0].textContent = 'Registros ' + mesNom + (Q.anio || '(todos los años)');
   }
 
   // Número rojo junto a "Consulta": solicitudes con más de 4 días sin cargar.
@@ -1864,7 +2044,7 @@
   }
 
   var CAMPOS_HIST = {
-    anio_surtido: 'Año surtido', cliente_id: 'Cliente', proveedor_id: 'Proveedor', contrarrecibo: 'Contrarrecibo', nur: 'NUR', cpt: 'CPT',
+    anio_surtido: 'Año surtido', mes_surtido: 'Mes surtido', cliente_id: 'Cliente', proveedor_id: 'Proveedor', contrarrecibo: 'Contrarrecibo', nur: 'NUR', cpt: 'CPT',
     descripcion: 'Descripción', tipo_servicio_id: 'Tipo de servicio', solicitante_id: 'Solicitante', fecha_solicitud: 'Fecha solicitud',
     fecha_carga: 'Fecha de carga', estatus: 'Estatus', notas: 'Notas', requiere_revision: 'Requiere revisión', eliminado: 'Dado de baja', motivo_baja: 'Motivo de baja', solicitado_proveedor: 'Solicitado al proveedor'
   };
@@ -1916,13 +2096,14 @@
     $('#cat-side').addEventListener('click', function (e) {
       var b = e.target.closest('button[data-cat]'); if (!b) return;
       catSel = b.dataset.cat; $('#cat-q').value = ''; $('#cat-dup').hidden = true; pintarLadoCat(); pintarCat();
+      if (!$('#cat-masivo').hidden) evaluarCatMasivo();
     });
     $('#cat-q').addEventListener('input', pintarCat);
     $('#cat-new').addEventListener('input', function () {
       var v = limpiar(this.value), box = $('#cat-dup');
-      var par = v ? parecidos(catSel, v) : [];
+      var par = v ? similaresCatalogo(catSel, v) : [];
       box.hidden = !par.length;
-      if (par.length) box.innerHTML = icon('i-alert') + '<span>Parecidos ya registrados: <b>' + par.slice(0, 6).map(function (x) { return esc(x.nombre) + (x.activo ? '' : ' (inactivo)'); }).join('</b>, <b>') + '</b></span>';
+      if (par.length) box.innerHTML = icon('i-alert') + '<span>Similares ya registrados: <b>' + par.slice(0, 6).map(function (x) { return esc(x.nombre) + (x.activo ? '' : ' (inactivo)'); }).join('</b>, <b>') + '</b></span>';
     });
     $('#cat-add').addEventListener('submit', async function (e) {
       e.preventDefault();
@@ -1930,11 +2111,12 @@
       if (!v) { inp.focus(); return; }
       var igual = state.cat[catSel].filter(function (x) { return norm(x.nombre) === norm(v); })[0];
       if (igual && igual.activo) { toast('info', 'Ya existe', igual.nombre); return; }
-      var par = parecidos(catSel, v).filter(function (x) { return norm(x.nombre) !== norm(v); });
-      if (par.length) {
-        var ok = await confirmar('¿Dar de alta “' + v + '”?', '<div class="notice warn">' + icon('i-alert') + '<span>Ya existen nombres parecidos: <b>' + par.slice(0, 5).map(function (x) { return esc(x.nombre); }).join('</b>, <b>') + '</b>. Si es el mismo, no lo dupliques.</span></div>', 'Dar de alta');
-        if (!ok) return;
-      }
+      var par = similaresCatalogo(catSel, v).filter(function (x) { return norm(x.nombre) !== norm(v); });
+      var msg = par.length
+        ? '<div class="notice warn">' + icon('i-alert') + '<span>Ya existen nombres similares: <b>' + par.slice(0, 5).map(function (x) { return esc(x.nombre); }).join('</b>, <b>') + '</b>. Si es el mismo, no lo dupliques.</span></div>'
+        : '<p class="card-hint">Se dará de alta como nuevo en el catálogo.</p>';
+      var ok = await confirmar('¿Autorizar alta de “' + v + '”?', msg, 'Autorizar y dar de alta');
+      if (!ok) return;
       try { await altaCatalogo(catSel, v); inp.value = ''; $('#cat-dup').hidden = true; inp.focus(); }
       catch (err) { toast('bad', 'No se pudo dar de alta', mensajeError(err)); }
     });
@@ -1967,6 +2149,174 @@
       inp.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); guardar(); } if (ev.key === 'Escape') { hecho = true; pintarCat(); } });
       inp.addEventListener('blur', guardar);
     });
+
+    // --- Carga masiva de catálogos (pegar lista o subir Excel/CSV)
+    var catMasivo = $('#cat-masivo');
+    catMasivo.innerHTML =
+      '<div class="toolbar" style="margin-bottom:10px">' +
+        '<button type="button" class="btn-ghost btn-sm" id="cat-m-tpl">' + icon('i-download') + 'Descargar plantilla Excel</button>' +
+        '<button type="button" class="btn-ghost btn-sm" id="cat-m-excel">' + icon('i-upload') + 'Subir Excel / CSV</button>' +
+        '<input type="file" id="cat-m-file" accept=".xlsx,.xls,.csv" hidden />' +
+        '<span class="card-hint">O pega los nombres directo abajo (uno por línea, desde Excel).</span>' +
+      '</div>' +
+      '<textarea id="cat-m-txt" class="field" rows="4" placeholder="Pega aquí los nombres, uno por línea…"></textarea>' +
+      '<div id="cat-m-prev" class="mt-12" hidden></div>';
+
+    var cmSt = { items: [], checks: {}, guardando: false };
+    var cmTxt = $('#cat-m-txt', catMasivo), cmPrev = $('#cat-m-prev', catMasivo), cmFile = $('#cat-m-file', catMasivo);
+
+    $$('[data-cat-modo]', $('#view-catalogos')).forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var mas = btn.dataset.catModo === 'masivo';
+        $$('[data-cat-modo]', $('#view-catalogos')).forEach(function (b) { b.setAttribute('aria-selected', b === btn ? 'true' : 'false'); });
+        $('#cat-add').hidden = mas;
+        if (mas) $('#cat-dup').hidden = true;
+        catMasivo.hidden = !mas;
+        if (mas) evaluarCatMasivo();
+      });
+    });
+
+    $('#cat-m-tpl', catMasivo).addEventListener('click', function () {
+      if (!window.XLSX) return;
+      var wb = XLSX.utils.book_new();
+      var ws = XLSX.utils.aoa_to_sheet([['NOMBRE'], ['EJEMPLO 1'], ['EJEMPLO 2']]);
+      ws['!cols'] = [{ wch: 40 }];
+      XLSX.utils.book_append_sheet(wb, ws, 'CATALOGO');
+      XLSX.writeFile(wb, 'plantilla_catalogo_' + catSel + '.xlsx');
+    });
+    $('#cat-m-excel', catMasivo).addEventListener('click', function () { if (!cmSt.guardando) cmFile.click(); });
+    cmFile.addEventListener('change', async function () {
+      var f = cmFile.files && cmFile.files[0];
+      cmFile.value = '';
+      if (!f || !window.XLSX) return;
+      try {
+        var wb = XLSX.read(await f.arrayBuffer(), { type: 'array' });
+        var ws = wb.Sheets[wb.SheetNames[0]];
+        var rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+        var nombres = [];
+        rows.forEach(function (r, idx) {
+          var v = limpiar(r[0]).toUpperCase();
+          if (!v) return;
+          if (idx === 0 && (norm(v) === 'NOMBRE' || norm(v) === 'CLIENTE' || norm(v) === 'PROVEEDOR' || norm(v) === 'SOLICITANTE' || norm(v) === 'TIPO DE SERVICIO')) return;
+          nombres.push(v);
+        });
+        cmTxt.value = nombres.join('\n');
+        cmSt.checks = {};
+        evaluarCatMasivo();
+      } catch (err) { toast('bad', 'No se pudo leer el archivo', mensajeError(err)); }
+    });
+    cmTxt.addEventListener('input', function () { cmSt.checks = {}; evaluarCatMasivo(); });
+
+    function evaluarCatMasivo() {
+      var lineas = cmTxt.value.split(/\r?\n/).map(function (l) { return limpiar(l).toUpperCase(); }).filter(Boolean);
+      var vistos = {};
+      cmSt.items = [];
+      lineas.forEach(function (nombre) {
+        var k = norm(nombre);
+        if (vistos[k]) return;
+        vistos[k] = true;
+        var ex = buscarEnCatalogo(catSel, nombre);
+        if (ex && ex.activo) {
+          cmSt.items.push({ key: k, nombre: nombre, estado: 'existe', ex: ex, similares: [] });
+        } else if (ex && !ex.activo) {
+          if (cmSt.checks[k] == null) cmSt.checks[k] = true;
+          cmSt.items.push({ key: k, nombre: nombre, estado: 'reactivar', ex: ex, similares: [] });
+        } else {
+          var sim = similaresCatalogo(catSel, nombre);
+          if (cmSt.checks[k] == null) cmSt.checks[k] = !sim.length;
+          cmSt.items.push({ key: k, nombre: nombre, estado: sim.length ? 'similar' : 'nuevo', ex: null, similares: sim });
+        }
+      });
+
+      if (!cmSt.items.length) { cmPrev.hidden = true; cmPrev.innerHTML = ''; return; }
+      var oldWrap = $('.table-wrap', cmPrev);
+      var prevScrollTop = oldWrap ? oldWrap.scrollTop : 0;
+      var prevScrollLeft = oldWrap ? oldWrap.scrollLeft : 0;
+      cmPrev.hidden = false;
+      var elegidos = cmSt.items.filter(function (x) { return x.estado !== 'existe' && cmSt.checks[x.key]; });
+      var seleccionables = cmSt.items.filter(function (x) { return x.estado !== 'existe'; });
+      var todosMarcados = seleccionables.length > 0 && elegidos.length === seleccionables.length;
+      var yaExisten = cmSt.items.filter(function (x) { return x.estado === 'existe'; }).length;
+      var conSim = cmSt.items.filter(function (x) { return x.estado === 'similar'; }).length;
+
+      cmPrev.innerHTML =
+        '<div class="masivo-stats">' +
+          '<span class="badge neutral">' + cmSt.items.length + ' únicos</span>' +
+          '<span class="badge ok">' + elegidos.length + ' por dar de alta</span>' +
+          (conSim ? '<span class="badge warn">' + conSim + ' con similares (desmarcados por seguridad)</span>' : '') +
+          (yaExisten ? '<span class="badge neutral">' + yaExisten + ' ya existen</span>' : '') +
+          '<span class="spacer"></span>' +
+          '<button type="button" class="btn-ghost btn-sm" id="cat-m-clear">Limpiar</button>' +
+          '<button type="button" class="btn-primary btn-sm" id="cat-m-save"' + (elegidos.length ? '' : ' disabled') + '>' + icon('i-check') + 'Dar de alta ' + elegidos.length + '</button>' +
+        '</div>' +
+        '<div class="table-wrap mt-12" style="max-height:340px;overflow:auto"><table class="grid"><thead><tr>' +
+          '<th style="width:40px;text-align:center"><input type="checkbox" id="cat-m-all" title="Marcar o desmarcar todos"' + (todosMarcados ? ' checked' : '') + ' /></th><th>Nombre</th><th>Estado</th><th>Detalle</th>' +
+        '</tr></thead><tbody>' +
+        cmSt.items.map(function (it) {
+          var badge = it.estado === 'existe' ? '<span class="badge neutral">Ya existe</span>'
+            : (it.estado === 'reactivar' ? '<span class="badge info">Reactivar</span>'
+            : (it.estado === 'similar' ? '<span class="badge warn">Similar existente</span>' : '<span class="badge ok">Nuevo</span>'));
+          var det = it.estado === 'existe' ? '<span class="muted">Se omitirá</span>'
+            : (it.estado === 'reactivar' ? '<span class="muted">Estaba desactivado; se reactivará</span>'
+            : (it.estado === 'similar' ? '<span style="color:var(--warn-ink);font-size:12px">Parecidos: <b>' + it.similares.slice(0, 3).map(function (s) { return esc(s.nombre); }).join('</b>, <b>') + '</b></span>' : '<span class="muted">Listo para alta</span>'));
+          var chk = it.estado === 'existe' ? '—'
+            : '<input type="checkbox" data-cat-m-chk="' + esc(it.key) + '"' + (cmSt.checks[it.key] ? ' checked' : '') + ' />';
+          return '<tr class="' + (it.estado === 'similar' ? 'row-warn' : '') + '">' +
+            '<td style="text-align:center">' + chk + '</td><td><b>' + esc(it.nombre) + '</b></td><td>' + badge + '</td><td>' + det + '</td></tr>';
+        }).join('') +
+        '</tbody></table></div>';
+
+      var newWrap = $('.table-wrap', cmPrev);
+      if (newWrap) { newWrap.scrollTop = prevScrollTop; newWrap.scrollLeft = prevScrollLeft; }
+      var chkAll = $('#cat-m-all', cmPrev);
+      if (chkAll) chkAll.addEventListener('change', function () {
+        seleccionables.forEach(function (x) { cmSt.checks[x.key] = chkAll.checked; });
+        evaluarCatMasivo();
+      });
+
+      $$('[data-cat-m-chk]', cmPrev).forEach(function (c) {
+        c.addEventListener('change', function () { cmSt.checks[c.dataset.catMChk] = c.checked; evaluarCatMasivo(); });
+      });
+      $('#cat-m-clear', cmPrev).addEventListener('click', function () { cmTxt.value = ''; cmSt.checks = {}; evaluarCatMasivo(); });
+      $('#cat-m-save', cmPrev).addEventListener('click', async function () {
+        if (!elegidos.length || cmSt.guardando) return;
+        var conSimSel = elegidos.filter(function (x) { return x.estado === 'similar'; });
+        var detalleAltas = elegidos.slice(0, 8).map(function (x) {
+          return '<li><b>' + esc(x.nombre) + '</b>' + (x.similares.length ? ' <span style="color:var(--warn-ink)">(similar a: ' + esc(x.similares[0].nombre) + ')</span>' : '') + '</li>';
+        }).join('') + (elegidos.length > 8 ? '<li>…y ' + (elegidos.length - 8) + ' más.</li>' : '');
+        var ok = await confirmar(
+          '¿Autorizar alta de ' + elegidos.length + (elegidos.length === 1 ? ' elemento' : ' elementos') + '?',
+          (conSimSel.length ? '<div class="notice warn" style="margin-bottom:10px">' + icon('i-alert') + '<span><b>' + conSimSel.length + '</b> tienen nombres similares ya registrados. Verifica que no sean duplicados.</span></div>' : '') +
+          '<ul style="margin:0;padding-left:18px;font-size:12.5px">' + detalleAltas + '</ul>',
+          'Autorizar y dar de alta'
+        );
+        if (!ok) return;
+        cmSt.guardando = true;
+        var btn = $('#cat-m-save', cmPrev);
+        cargando(btn, true, 'Guardando…');
+        try {
+          var nuevos = elegidos.filter(function (x) { return x.estado !== 'reactivar'; }).map(function (x) { return { nombre: x.nombre }; });
+          var reactivar = elegidos.filter(function (x) { return x.estado === 'reactivar'; }).map(function (x) { return x.ex.id; });
+          if (nuevos.length) {
+            var r1 = await sb.from(catSel).insert(nuevos);
+            if (r1.error) throw r1.error;
+          }
+          if (reactivar.length) {
+            var r2 = await sb.from(catSel).update({ activo: true }).in('id', reactivar);
+            if (r2.error) throw r2.error;
+          }
+          await cargarCatalogos();
+          toast('ok', 'Catálogo actualizado', elegidos.length + (elegidos.length === 1 ? ' elemento dado de alta' : ' elementos dados de alta'));
+          cmTxt.value = ''; cmSt.checks = {}; evaluarCatMasivo();
+        } catch (err) {
+          toast('bad', 'No se pudo completar el alta', mensajeError(err));
+          cargando(btn, false);
+        } finally {
+          cmSt.guardando = false;
+        }
+      });
+    }
+
     pintarCat();
   }
   // Menú lateral de Catálogos con el conteo de activos.
@@ -2282,6 +2632,7 @@
   /* ---------- Carga masiva desde Excel ---------- */
   var MASIVO_MAP = {
     'ANO SURTIDO': 'anio_surtido', 'ANIO SURTIDO': 'anio_surtido', 'ANO': 'anio_surtido',
+    'MES SURTIDO': 'mes_surtido', 'MES': 'mes_surtido',
     'CLIENTE': 'cliente',
     'PROVEEDOR': 'proveedor',
     'CONTRARRECIBO': 'contrarrecibo',
@@ -2298,7 +2649,7 @@
 
   function descargarPlantillaMasiva() {
     if (!window.XLSX) { toast('bad', 'No se cargó la librería de Excel'); return; }
-    var enc = ['CLIENTE', 'PROVEEDOR', 'CONTRARRECIBO', 'NUR', 'CPT', 'DESCRIPCION', 'TIPO DE SERVICIO', 'FECHA SOLICITUD', 'FECHA DE CARGA', 'ESTATUS', 'NOTAS', 'AÑO SURTIDO'];
+    var enc = ['CLIENTE', 'PROVEEDOR', 'CONTRARRECIBO', 'NUR', 'CPT', 'DESCRIPCION', 'TIPO DE SERVICIO', 'FECHA SOLICITUD', 'FECHA DE CARGA', 'ESTATUS', 'NOTAS', 'AÑO SURTIDO', 'MES SURTIDO'];
     var ejemplo = [
       { t: 's', v: (state.cat.clientes[0] && state.cat.clientes[0].nombre) || 'EJEMPLO CLIENTE' },
       { t: 's', v: (state.cat.proveedores[0] && state.cat.proveedores[0].nombre) || 'EJEMPLO PROVEEDOR' },
@@ -2311,13 +2662,14 @@
       { t: 's', v: '' },
       { t: 's', v: 'PENDIENTE' },
       { t: 's', v: '' },
-      { t: 'n', v: anioActual() }
+      { t: 'n', v: anioActual() },
+      { t: 's', v: nombreMes(+hoyISO().slice(5, 7)) }
     ];
     var wb = XLSX.utils.book_new();
     var ws = XLSX.utils.aoa_to_sheet([enc]);
     ejemplo.forEach(function (c, i) { ws[XLSX.utils.encode_cell({ r: 1, c: i })] = c; });
     ws['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: 1, c: enc.length - 1 } });
-    ws['!cols'] = [22, 32, 16, 16, 14, 42, 22, 16, 16, 18, 28, 13].map(function (w) { return { wch: w }; });
+    ws['!cols'] = [22, 32, 16, 16, 14, 42, 22, 16, 16, 18, 28, 13, 14].map(function (w) { return { wch: w }; });
     XLSX.utils.book_append_sheet(wb, ws, 'PLANTILLA');
 
     var inst = [
@@ -2341,6 +2693,17 @@
     if (!cell || cell.v == null) return '';
     if (cell.t === 'n') return Number.isInteger(cell.v) ? String(cell.v) : limpiar(cell.w || String(cell.v));
     return limpiar(cell.v);
+  }
+
+  function parseMesExcel(txt) {
+    var s = norm(txt);
+    if (!s) return null;
+    if (/^\d+$/.test(s)) {
+      var n = +s;
+      return (n >= 1 && n <= 12) ? n : 'invalid';
+    }
+    var idx = MESES.findIndex(function (m) { return norm(m) === s || norm(m).slice(0, 3) === s.slice(0, 3) && s.length >= 3; });
+    return idx >= 0 ? (idx + 1) : 'invalid';
   }
 
   function celdaFechaExcel(cell) {
@@ -2367,6 +2730,51 @@
     return state.cat[cat].filter(function (x) { return norm(x.nombre) === n; })[0] || null;
   }
 
+  // Directorio de equivalencias entre razón social y nombre comercial de proveedores.
+  var DIRECTORIO_PROVEEDORES = [
+    ['CRISTA ELSA HERNANDEZ JUAREZ', 'FARMACIAS AGUASCALIENTES'],
+    ['COMERCIALIZADORA FARMACEUTICA DEL SURESTE SA DE CV', 'FARMATODO'],
+    ['SERVICIOS Y SUMINISTROS YENED', 'MEDIKAL'],
+    ['ALMA ROSA MARTINEZ VALENCIA', 'FARMACIAS MV'],
+    ['ILIANA ALINE CUEVAS RAMIREZ', 'REFORMA DE OAXACA'],
+    ['ILSE GABRIELA VAZQUEZ MARTINEZ', 'FARMACIAS GABBY'],
+    ['BEACON,HEALTHANDTECHNOLOGYSOLUTIONS SA DE CV', 'BUSCAMED'],
+    ['HIGH TRADE BUSINESS MEXICO SA DE CV', 'HTBMEXT'],
+    ['KLYNS FARMACIAS SA DE CV', 'KLYNS'],
+    ['PREVIMED HIGH QUALITY S.A. DE C.V.', 'PREVIMED'],
+    ['TRATAMIENTOS INDIVIDUALIZADOS SA DE CV', 'INTEGRAMED'],
+    ['ACESO DISTRIBUIDORA DE MEDICAMENTOS SA DE CV', 'ACESO SAD'],
+    ['JUAN DAVID DIAZ BARRIGA', 'FARMACIA UNION'],
+    ['PHARMA AMBE SA DE CV', 'MASPHARMA'],
+    ['FARMACON SA DE CV', 'YZA'],
+    ['DISTRIBUIDORA FARMACEUTICA STA. MARIA SA DE CV', 'FARMACIA STA MARIA'],
+    ['FARMACIAS VALLARTA SA DE CV', 'FARMACIA VALLARTA'],
+    ['JUAN DARIO CALDERON VALDIVIA', 'FARMACIA SAN LORENZO'],
+    ['CONCEPCION GORDILLO MENDEZ', 'FARMACIAS ESPECIALIZADAS TAPACHULA'],
+    ['PABLO ESTEBAN ORTIZ DE LA MAZA', 'PROLIFE'],
+    ['OPERADOR DE FARMACIAS AF DEL CENTRO SD', 'FARMACIAS FLEMING'],
+    ['ATMAN KARIME KURI LOPEZ', 'LIBANO'],
+    ['FARMACÉUTICOS VIDA SA DE CV', 'FARMACIA MAYPO'],
+    ['AURELIO CASTELAN ORTEGA', 'FARMACIA POR TU SALUD'],
+    ['SANDRA AGUILERA GONZALEZ', 'FARMA TX'],
+    ['DISTRIBUIDORA DE INSUMOS Y MEDICAMENTOS ESPECIALIZADOS DE PUEBLA', 'PHARMACENTER'],
+    ['OSCAR BECERRA', 'SEGURIDAD Y SALUD DEL BAJIO'],
+    ['PRODUCTOS Y SERVICIOS MEDICOS EN RED SA DE CV', 'FARMARED'],
+    ['JOSE ANGEL SANCHEZ TRUJILLO', 'FARMACIAS AIO']
+  ];
+
+  function equivalentesProveedor(nombre) {
+    var c = compact(nombre);
+    if (!c) return [];
+    var out = [];
+    DIRECTORIO_PROVEEDORES.forEach(function (par) {
+      var a = compact(par[0]), b = compact(par[1]);
+      if (a === c || (c.length >= 4 && (a.indexOf(c) >= 0 || c.indexOf(a) >= 0))) out.push(par[1]);
+      if (b === c || (c.length >= 4 && (b.indexOf(c) >= 0 || c.indexOf(b) >= 0))) out.push(par[0]);
+    });
+    return out;
+  }
+
   function similaresCatalogo(cat, nombre) {
     var c = compact(nombre);
     if (c.length < 2) return [];
@@ -2387,6 +2795,15 @@
         vistos[x.id] = true;
         res.push(x);
       });
+    }
+    if (cat === 'proveedores') {
+      var eqs = equivalentesProveedor(nombre).map(compact);
+      if (eqs.length) {
+        agregar(state.cat.proveedores.filter(function (x) {
+          var ox = compact(x.nombre);
+          return eqs.some(function (eq) { return ox === eq || ox.indexOf(eq) >= 0 || eq.indexOf(ox) >= 0; });
+        }));
+      }
     }
     agregar(parecidos(cat, nombre));
     agregar(state.cat[cat].filter(function (x) {
@@ -2467,6 +2884,7 @@
           var raw = {
             filaExcel: r + 1,
             anio: celdaTextoExcel(celda('anio_surtido')),
+            mes: parseMesExcel(celdaTextoExcel(celda('mes_surtido'))),
             cliente: celdaTextoExcel(celda('cliente')).toUpperCase(),
             proveedor: celdaTextoExcel(celda('proveedor')).toUpperCase(),
             contrarrecibo: celdaTextoExcel(celda('contrarrecibo')),
@@ -2568,14 +2986,21 @@
         var cptNota = '';
         if (state.catalogoCPT && f.cpt) {
           var infoCpt = st.cptMap[f.cpt];
-          if (!infoCpt || !infoCpt.total) {
-            if (!desc || !tipoNom) errs.push('CPT no existe en catálogo');
+          if (esTipoFarmacia(tipoNom) && desc) {
+            cptNota = 'Medicamento / sin catálogo CPT';
+          } else if (!infoCpt || !infoCpt.total) {
+            if (!desc || !tipoNom) errs.push('CPT no existe en catálogo: incluye Descripción y Tipo de servicio');
+            else cptNota = 'Captura manual (sin catálogo CPT)';
           } else if (!infoCpt.hab.length) {
             errs.push('CPT deshabilitado en catálogo');
           } else if (infoCpt.hab.length === 1) {
-            desc = limpiar(infoCpt.hab[0].descripcion).toUpperCase();
-            tipoNom = limpiar(infoCpt.hab[0].tipo_servicio).toUpperCase();
-            cptNota = infoCpt.historial ? 'CPT tomado de historial' : 'CPT verificado en catálogo';
+            if (infoCpt.historial && desc && tipoNom) {
+              cptNota = 'Captura manual (sin catálogo CPT)';
+            } else {
+              desc = limpiar(infoCpt.hab[0].descripcion).toUpperCase();
+              tipoNom = limpiar(infoCpt.hab[0].tipo_servicio).toUpperCase();
+              cptNota = infoCpt.historial ? 'CPT tomado de historial' : 'CPT verificado en catálogo';
+            }
           } else {
             var idxEl = st.cptEleccion[f.filaExcel];
             var elegida = idxEl != null ? infoCpt.hab[idxEl] : null;
@@ -2644,6 +3069,10 @@
         var pRes = resolverCat('proveedores', f.proveedor, 'Proveedor');
         var solNombre = nombreUsuarioActual();
         var tRes = resolverCat('tipos_servicio', tipoNom, 'Tipo de servicio');
+        var esFarm = esTipoFarmacia(tRes.nombre || tipoNom);
+        if (f.mes === 'invalid' && esFarm) {
+          errs.push('Mes surtido inválido (usa 1–12 o nombre del mes)');
+        }
 
         if (!f.contrarrecibo) errs.push('Falta contrarrecibo');
         else if (!/^\d+$/.test(f.contrarrecibo)) errs.push('Contrarrecibo solo números');
@@ -2683,6 +3112,7 @@
           tipo_servicio: tRes.nombre, descripcion: desc,
           datos: {
             anio_surtido: anio,
+            mes_surtido: (esFarm && f.mes && f.mes !== 'invalid') ? f.mes : null,
             cliente_id: cRes.id,
             proveedor_id: pRes.id,
             solicitante_id: null,
@@ -2831,7 +3261,7 @@
       '</div>';
 
       html += '<div class="table-wrap mt-12" style="max-height:420px;overflow:auto"><table class="grid"><thead><tr>' +
-        '<th>Fila</th><th>Estado</th><th>Año</th><th>Cliente</th><th>Proveedor</th><th>Contrarrecibo</th><th>NUR</th><th>CPT</th><th>Descripción</th><th>Tipo</th><th>Solicitante</th><th>F. Solicitud</th><th>F. Carga</th><th>Detalle / Acción</th>' +
+        '<th>Fila</th><th>Estado</th><th>Año</th><th>Mes</th><th>Cliente</th><th>Proveedor</th><th>Contrarrecibo</th><th>NUR</th><th>CPT</th><th>Descripción</th><th>Tipo</th><th>Solicitante</th><th>F. Solicitud</th><th>F. Carga</th><th>Detalle / Acción</th>' +
         '</tr></thead><tbody>' +
         (visibles.length ? visibles.map(function (r) {
           var cls = r.omitida ? '' : (r.errs.length ? 'row-bad' : (r.warns.length ? 'row-warn' : ''));
@@ -2854,6 +3284,7 @@
           return '<tr class="' + cls + '"' + (r.omitida ? ' style="opacity:.55"' : '') + '>' +
             '<td class="num">' + r.filaExcel + '</td><td>' + estBadge + '</td>' +
             '<td class="num">' + (r.datos.anio_surtido ? esc(r.datos.anio_surtido) : faltaTag) + '</td>' +
+            '<td class="num">' + (r.datos.mes_surtido ? esc(nombreMes(r.datos.mes_surtido)) : '—') + '</td>' +
             '<td>' + (r.cliente ? esc(r.cliente) : faltaTag) + '</td><td>' + (r.proveedor ? esc(r.proveedor) : faltaTag) + '</td>' +
             '<td class="mono">' + (r.datos.contrarrecibo ? esc(r.datos.contrarrecibo) : faltaTag) + '</td>' +
             '<td class="mono">' + (r.datos.nur ? esc(r.datos.nur) : faltaTag) + '</td>' +
@@ -2863,10 +3294,15 @@
             '<td class="num">' + (!r.datos.fecha_solicitud ? faltaTag : (r.datos.fecha_solicitud === 'invalid' ? '<span class="badge bad plain">Inválida</span>' : isoADMY(r.datos.fecha_solicitud))) + '</td>' +
             '<td class="num">' + (r.datos.fecha_carga === 'invalid' ? '<span class="badge bad plain">Inválida</span>' : (r.datos.fecha_carga ? isoADMY(r.datos.fecha_carga) : '—')) + '</td>' +
             '<td>' + det + '</td></tr>';
-        }).join('') : '<tr><td colspan="14" class="empty">No hay filas en este filtro.</td></tr>') +
+        }).join('') : '<tr><td colspan="15" class="empty">No hay filas en este filtro.</td></tr>') +
         '</tbody></table></div>';
 
+      var oldPrevWrap = $('.table-wrap', prev);
+      var prevTop = oldPrevWrap ? oldPrevWrap.scrollTop : 0;
+      var prevLeft = oldPrevWrap ? oldPrevWrap.scrollLeft : 0;
       prev.innerHTML = html;
+      var newPrevWrap = $('.table-wrap', prev);
+      if (newPrevWrap) { newPrevWrap.scrollTop = prevTop; newPrevWrap.scrollLeft = prevLeft; }
       $$('[data-prev-filtro]', prev).forEach(function (b) {
         b.addEventListener('click', function () { st.filtroPrev = b.dataset.prevFiltro; evaluarYMostrar(); });
       });
@@ -2905,6 +3341,27 @@
 
     async function importarFilasMasivas(validas, conWarn, nuevosCat) {
       if (!validas.length || st.importando) return;
+      var listaNuevos = [];
+      ['clientes', 'proveedores', 'tipos_servicio'].forEach(function (ck) {
+        Object.keys(nuevosCat[ck]).forEach(function (kn) {
+          var nom = nuevosCat[ck][kn];
+          var sim = similaresCatalogo(ck, nom);
+          listaNuevos.push({ cat: ck, nombre: nom, sim: sim });
+        });
+      });
+      if (listaNuevos.length) {
+        var okCat = await confirmar(
+          '¿Autorizar alta de ' + listaNuevos.length + (listaNuevos.length === 1 ? ' valor nuevo' : ' valores nuevos') + ' en catálogos?',
+          '<p class="card-hint" style="margin-bottom:8px">Se crearán o reactivarán estos registros antes de cargar los agregados:</p>' +
+          '<ul style="margin:0;padding-left:18px;font-size:12.5px">' +
+            listaNuevos.map(function (x) {
+              return '<li><b>' + esc(x.nombre) + '</b> (' + esc(x.cat) + ')' + (x.sim.length ? ' <span style="color:var(--warn-ink)">— similar a: ' + esc(x.sim[0].nombre) + '</span>' : '') + '</li>';
+            }).join('') +
+          '</ul>',
+          'Autorizar y continuar'
+        );
+        if (!okCat) return;
+      }
       if (conWarn.length) {
         var detalleDup = conWarn.slice(0, 6).map(function (r) {
           return '<li><b>Fila ' + r.filaExcel + ' · NUR ' + esc(r.datos.nur) + ':</b> ' + esc(r.warns.join(' · ')) + '</li>';
@@ -3322,7 +3779,12 @@
         }).join('') : '<tr><td colspan="8" class="empty">No hay filas en este filtro.</td></tr>') +
         '</tbody></table></div>';
 
+      var oldPrevWrap = $('.table-wrap', prev);
+      var prevTop = oldPrevWrap ? oldPrevWrap.scrollTop : 0;
+      var prevLeft = oldPrevWrap ? oldPrevWrap.scrollLeft : 0;
       prev.innerHTML = html;
+      var newPrevWrap = $('.table-wrap', prev);
+      if (newPrevWrap) { newPrevWrap.scrollTop = prevTop; newPrevWrap.scrollLeft = prevLeft; }
       $$('[data-act-filtro]', prev).forEach(function (b) {
         b.addEventListener('click', function () { st.filtro = b.dataset.actFiltro; evaluarYMostrarAct(); });
       });
