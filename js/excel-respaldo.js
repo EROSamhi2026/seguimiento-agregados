@@ -21,11 +21,11 @@
   'use strict';
 
   var ENCABEZADOS = [
-    'CLIENTE', 'PROVEEDOR', 'CONTRARRECIBO', 'NUR', 'CPT', 'DESCRIPCION',
+    'CLIENTE', 'PROVEEDOR', 'CONTRARRECIBO', 'ID TICKET', 'NUR', 'CPT', 'DESCRIPCION',
     'TIPO DE SERVICIO', 'SOLICITANTE', 'FECHA SOLICITUD', 'FECHA DE CARGA',
     'ESTATUS', 'ESTATUS OPERACIONES', 'NOTAS', 'AÑO SURTIDO', 'SOLICITADO AL PROVEEDOR'
   ];
-  var ANCHOS = [18, 42, 15, 16, 16, 52, 22, 20, 15, 15, 16, 30, 40, 12, 24];
+  var ANCHOS = [18, 42, 15, 16, 16, 16, 52, 22, 20, 15, 15, 16, 30, 40, 12, 24];
 
   // 'AAAA-MM-DD' → número de serie de Excel (fecha real, no texto)
   function serieExcel(iso) {
@@ -54,7 +54,7 @@
   function filaAgregado(r, extra) {
     var fila = [
       celdaTexto(r.cliente), celdaTexto(r.proveedor), celdaTexto(r.contrarrecibo),
-      celdaTexto(r.nur), celdaTexto(r.cpt), celdaTexto(r.descripcion),
+      celdaTexto(r.id_ticket), celdaTexto(r.nur), celdaTexto(r.cpt), celdaTexto(r.descripcion),
       celdaTexto(r.tipo_servicio), celdaTexto(r.solicitante),
       celdaFecha(r.fecha_solicitud), celdaFecha(r.fecha_carga),
       celdaTexto(r.estatus), celdaTexto(r.estatus_operaciones), celdaTexto(r.notas),

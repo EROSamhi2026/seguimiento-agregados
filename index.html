@@ -200,6 +200,7 @@
               </div>
               <div><label class="label">Solicitud desde</label><div class="date" data-date="f-desde"></div></div>
               <div><label class="label">Solicitud hasta</label><div class="date" data-date="f-hasta"></div></div>
+              <div><label class="label" for="f-ticket">ID Ticket</label><input id="f-ticket" class="field mono" placeholder="Número de ticket" autocomplete="off" /></div>
             </div>
             <div class="toolbar mt-12">
               <button class="btn-ghost btn-sm" type="button" id="btn-more"><svg><use href="#i-filter"/></svg><span>Más filtros</span></button>
@@ -260,10 +261,15 @@
           <div class="card-head">
             <div>
               <h2 class="card-title">Actualizar agregado</h2>
-              <p class="card-hint">Actualiza de forma masiva la <b>fecha de carga</b>, el <b>estatus</b> y las <b>notas</b> de registros que ya existen en la base, buscando por <b>NUR</b> (y <b>CPT</b> si hay más de un estudio).</p>
+              <p class="card-hint" id="act-hint">Actualiza de forma masiva la <b>fecha de carga</b>, el <b>estatus</b> y las <b>notas</b> de registros existentes buscando por <b>NUR</b> (y <b>CPT</b>).</p>
+            </div>
+            <div class="seg" role="tablist" aria-label="Modo de actualización">
+              <button class="seg-btn" type="button" role="tab" data-act-modo="excel" aria-selected="true">Excel estructurado</button>
+              <button class="seg-btn" type="button" role="tab" data-act-modo="carta" aria-selected="false">Carta de agregado (PDF / Excel / Word)</button>
             </div>
           </div>
           <div id="actualizar-wrap" class="mt-16"></div>
+          <div id="carta-wrap" class="mt-16" hidden></div>
         </div>
       </section>
 
@@ -364,13 +370,14 @@
       <div class="form-section">Seguimiento</div>
       <div class="col-3" data-wrap="fecha_solicitud"><label class="label">Fecha de solicitud <span class="req">*</span></label><div class="date" data-f="fecha_solicitud"></div></div>
       <div class="col-3" data-wrap="fecha_carga"><label class="label">Fecha de carga</label><div class="date" data-f="fecha_carga"></div></div>
-      <div class="col-6" data-wrap="estatus"><label class="label">Estatus</label>
+      <div class="col-3" data-wrap="estatus"><label class="label">Estatus</label>
         <select class="field" data-f="estatus">
           <option value="PENDIENTE">PENDIENTE</option>
           <option value="ACLARACIÓN SERVICIO NO BRINDADO">ACLARACIÓN SERVICIO NO BRINDADO</option>
           <option value="CARGADO" disabled title="Se asigna al capturar la fecha de carga">CARGADO</option>
         </select>
       </div>
+      <div class="col-3" data-wrap="id_ticket"><label class="label">ID Ticket <span class="req">*</span></label><input class="field mono" data-f="id_ticket" maxlength="60" placeholder="Número de ticket" /></div>
       <div class="col-12" data-wrap="notas"><label class="label">Notas</label><textarea class="field" data-f="notas" rows="2" maxlength="1000" placeholder="Opcional"></textarea></div>
 
       <div class="col-12 live-status" data-live></div>
@@ -452,6 +459,7 @@
 
   <script src="vendor/supabase-2.45.4.js"></script>
   <script src="vendor/xlsx-0.18.5.full.min.js"></script>
+  <script src="vendor/pdf.min.js"></script>
   <script src="config.js"></script>
   <script src="js/excel-respaldo.js"></script>
   <script src="js/app.js"></script>
