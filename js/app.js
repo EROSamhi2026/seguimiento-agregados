@@ -1583,7 +1583,7 @@
       if (state.anios.indexOf(datos.anio_surtido) < 0) cargarCatalogos();
       if (modo === 'nuevo') {
         toast('ok', 'Agregado guardado', 'NUR ' + datos.nur + ' · ' + datos.cpt + (datos.fecha_carga ? ' · cargado' : ''));
-        if (cfg.onCreado) cfg.onCreado({ contrarrecibo: datos.contrarrecibo, nur: datos.nur, cpt: datos.cpt, descripcion: datos.descripcion, tipo_servicio: nombreDe('tipos_servicio', datos.tipo_servicio_id) });
+        if (cfg.onCreado) cfg.onCreado({ id_ticket: datos.id_ticket, contrarrecibo: datos.contrarrecibo, nur: datos.nur, cpt: datos.cpt, descripcion: datos.descripcion, tipo_servicio: nombreDe('tipos_servicio', datos.tipo_servicio_id) });
         limpiarParaSiguiente();
       } else {
         toast('ok', 'Cambios guardados', 'NUR ' + datos.nur);
@@ -3465,6 +3465,7 @@
           insertados += lote.length;
           lote.forEach(function (r) {
             capturados.push({
+              id_ticket: r.datos.id_ticket,
               contrarrecibo: r.datos.contrarrecibo,
               nur: r.datos.nur,
               cpt: r.datos.cpt,
