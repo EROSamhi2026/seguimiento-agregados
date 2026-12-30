@@ -970,9 +970,10 @@
      tablita: al pegar en Outlook sale como tabla, y al pegar en Excel cada
      dato cae en su celda (el NUR se queda como texto).
      ========================================================================= */
-  var COPIA_ENC = ['CONTRARRECIBO', 'NUR', 'CPT', 'DESCRIPCION', 'TIPO DE SERVICIO'];
-  // Los 5 datos que se copian para el correo: contrarrecibo, NUR, CPT, descripción y tipo de servicio.
-  function copiaValores(r) { return [r.contrarrecibo || '', r.nur || '', r.cpt || '', r.descripcion || '', r.tipo_servicio || '']; }
+  var COPIA_ENC = ['ID TICKET', 'CONTRARRECIBO', 'NUR', 'CPT', 'DESCRIPCION', 'TIPO DE SERVICIO'];
+  // Los 6 datos que se copian para el correo: ID Ticket, contrarrecibo, NUR, CPT, descripción y tipo de servicio.
+  function copiaValores(r) { return [r.id_ticket || '', r.contrarrecibo || '', r.nur || '', r.cpt || '', r.descripcion || '', r.tipo_servicio || '']; }
+  var COPIA_LEYENDA = 'Por favor, una vez que cuenten con los agregados cargados, les agradecemos reasignarnos los tickets correspondientes. ¡Muchas gracias!';
   // Armo la tablita en HTML (para Outlook) y en texto separado por tabuladores (para Excel).
   function tablaCorreo(rows) {
     var th = 'style="border:1px solid #808080;padding:3px 8px;background:#D9E1F2;font-weight:bold;text-align:left;white-space:nowrap"';
@@ -980,8 +981,9 @@
     var html = '<table style="border-collapse:collapse;font-family:Calibri,Arial,sans-serif;font-size:11pt">' +
       '<tr>' + COPIA_ENC.map(function (h) { return '<th ' + th + '>' + esc(h) + '</th>'; }).join('') + '</tr>' +
       rows.map(function (r) { return '<tr>' + copiaValores(r).map(function (v) { return '<td ' + td + '>' + esc(v) + '</td>'; }).join('') + '</tr>'; }).join('') +
-      '</table>';
-    var texto = COPIA_ENC.join('\t') + '\n' + rows.map(function (r) { return copiaValores(r).join('\t'); }).join('\n');
+      '</table>' +
+      '<p style="font-family:Calibri,Arial,sans-serif;font-size:11pt;margin-top:10px">' + esc(COPIA_LEYENDA) + '</p>';
+    var texto = COPIA_ENC.join('\t') + '\n' + rows.map(function (r) { return copiaValores(r).join('\t'); }).join('\n') + '\n\n' + COPIA_LEYENDA;
     return { html: html, texto: texto };
   }
   // Copio al portapapeles en los dos formatos; si el navegador no deja, uso el método alterno.
@@ -3965,7 +3967,57 @@
     throw new Error('No se encontró contenido de texto en el archivo Word.');
   }
 
-  async function extraerContenidoCarta(file) {
+  var _ocrWorkerPromise = null;
+  async function getOcrWorker() {
+    if (!window.Tesseract) throw new Error('No se cargó el motor OCR (Tesseract.js).');
+    if (!_ocrWorkerPromise) {
+      _ocrWorkerPromise = window.Tesseract.createWorker('spa+eng', 1, {
+        errorHandler: function () {}
+      }).catch(function (err) {
+        _ocrWorkerPromise = null;
+        throw err;
+      });
+    }
+    return _ocrWorkerPromise;
+  }
+
+  function limpiarCanvasOCR(canvas) {
+    var ctx = canvas.getContext('2d', { willReadFrequently: true });
+    var img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    var d = img.data;
+    // Canal mínimo RGB: elimina marcas de agua/sellos pastel (>175) sin borrar texto negro ni cifras/$ azules
+    for (var i = 0; i < d.length; i += 4) {
+      var m = Math.min(d[i], d[i + 1], d[i + 2]);
+      var v = m > 175 ? 255 : Math.max(0, Math.min(255, Math.round((m - 30) * 1.45)));
+      d[i] = v; d[i + 1] = v; d[i + 2] = v; d[i + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    return canvas;
+  }
+
+  async function ocrCanvasToItems(canvas, scale) {
+    var worker = await getOcrWorker();
+    var res = await worker.recognize(canvas);
+    var words = (res && res.data && res.data.words) ? res.data.words : [];
+    var sc = scale || 1;
+    var h = canvas.height;
+    return words.filter(function (w) {
+      return w && w.text && w.text.trim() && w.bbox;
+    }).map(function (w) {
+      var x0 = w.bbox.x0 / sc;
+      var x1 = w.bbox.x1 / sc;
+      var y0 = w.bbox.y0 / sc;
+      var y1 = w.bbox.y1 / sc;
+      return {
+        str: w.text.trim(),
+        width: Math.max(1, x1 - x0),
+        height: Math.max(4, y1 - y0),
+        transform: [1, 0, 0, 1, x0, (h / sc) - y1]
+      };
+    });
+  }
+
+  async function extraerContenidoCarta(file, onProgress) {
     var ext = (file.name.split('.').pop() || '').toLowerCase();
     var buf = await file.arrayBuffer();
     if (ext === 'pdf') {
@@ -4010,7 +4062,114 @@
         }).filter(function (ln) { return ln.cells.length > 0; });
       }
 
-      function extraerGridPdf(opList, items) {
+      function unionInteligenteCelda(cellItems, opts) {
+        if (!cellItems || !cellItems.length) return '';
+        var sorted = cellItems.slice().sort(function (a, b) {
+          return (Math.abs(b.y - a.y) > 3) ? (b.y - a.y) : (a.x - b.x);
+        });
+        var lines = [];
+        var curY = sorted[0].y;
+        var curLine = [];
+        sorted.forEach(function (it) {
+          if (Math.abs(it.y - curY) > 3) {
+            lines.push(curLine);
+            curLine = [it];
+            curY = it.y;
+          } else {
+            curLine.push(it);
+          }
+        });
+        if (curLine.length) lines.push(curLine);
+
+        var lineTexts = lines.map(function (arr) {
+          var s = '';
+          arr.forEach(function (it) {
+            var tok = String(it.s || '');
+            if (!tok.trim()) return;
+            s += (s && !s.endsWith('-') ? ' ' : '') + tok.trim();
+          });
+          return limpiar(s);
+        }).filter(Boolean);
+
+        if (!lineTexts.length) return '';
+        var isDesc = opts && opts.isDesc;
+        var isCode = opts && opts.isCode;
+        var out = lineTexts[0];
+        for (var i = 1; i < lineTexts.length; i++) {
+          var nxt = lineTexts[i];
+          if (out.endsWith('-')) {
+            out = out + nxt;
+          } else if (isDesc) {
+            out = out + ' ' + nxt;
+          } else if (isCode && !/\s/.test(out) && !/\s/.test(nxt) && /^[A-Z0-9\-_]+$/i.test(out) && /^[A-Z0-9\-_]+$/i.test(nxt)) {
+            out = out + nxt;
+          } else if (/[A-ZÁÉÍÓÚÑ0-9]$/i.test(out) && /^[A-ZÁÉÍÓÚÑ0-9]{1,4}$/i.test(nxt) && !/^(DE|LA|EL|EN|CON|POR|SIN|IVA|NO|SI|Y|O|A|AL|DEL)$/i.test(nxt)) {
+            out = out + nxt;
+          } else {
+            out = out + ' ' + nxt;
+          }
+        }
+        return limpiar(out);
+      }
+
+      function colapsarColumnasFantasma(rows) {
+        if (!rows || rows.length < 2) return rows;
+        var cols = rows[0].length;
+        var keep = rows.map(function (r) { return r.slice(); });
+
+        // 1. Fusionar columna de solo "$" con la columna siguiente de monto
+        for (var c = 0; c < cols - 1; c++) {
+          var soloSigno = true;
+          var tieneSigno = false;
+          for (var r = 1; r < keep.length; r++) {
+            var v = String(keep[r][c] || '').trim();
+            if (!v) continue;
+            if (v === '$') tieneSigno = true;
+            else { soloSigno = false; break; }
+          }
+          if (soloSigno && tieneSigno) {
+            for (var r2 = 1; r2 < keep.length; r2++) {
+              if (keep[r2][c] === '$' && keep[r2][c + 1]) {
+                keep[r2][c + 1] = '$ ' + keep[r2][c + 1].replace(/^\$\s*/, '');
+                keep[r2][c] = '';
+              }
+            }
+            if (keep[0][c] && !keep[0][c + 1]) {
+              keep[0][c + 1] = keep[0][c];
+              keep[0][c] = '';
+            }
+          }
+        }
+
+        // 2. Fusionar columnas adyacentes sin traslape en filas de datos cuando una no tiene encabezado
+        for (var c2 = 0; c2 < cols - 1; c2++) {
+          var h1 = String(keep[0][c2] || '').trim();
+          var h2 = String(keep[0][c2 + 1] || '').trim();
+          if (h1 && h2) continue;
+          var sinTraslape = true;
+          for (var r3 = 1; r3 < keep.length; r3++) {
+            if (keep[r3][c2] && keep[r3][c2 + 1]) { sinTraslape = false; break; }
+          }
+          if (sinTraslape) {
+            for (var r4 = 0; r4 < keep.length; r4++) {
+              keep[r4][c2] = limpiar((keep[r4][c2] || '') + ' ' + (keep[r4][c2 + 1] || ''));
+              keep[r4][c2 + 1] = '';
+            }
+          }
+        }
+
+        // 3. Eliminar columnas completamente vacías
+        var activeCols = [];
+        for (var c3 = 0; c3 < cols; c3++) {
+          var hasVal = keep.some(function (r) { return !!String(r[c3] || '').trim(); });
+          if (hasVal) activeCols.push(c3);
+        }
+        return keep.map(function (r) {
+          return activeCols.map(function (idx) { return r[idx] || ''; });
+        }).filter(function (r) { return r.some(Boolean); });
+      }
+
+      function extraerGridPdf(opList, items, pageView) {
         var OPS = window.pdfjsLib.OPS;
         var stack = [];
         var ctm = [1, 0, 0, 1, 0, 0];
@@ -4059,9 +4218,30 @@
           return out;
         }
         if (vSegs.length < 3 || hSegs.length < 3) return null;
+        var pageW = pageView ? Math.abs(pageView[2] - pageView[0]) : 612;
+        var pageH = pageView ? Math.abs(pageView[3] - pageView[1]) : 792;
+        // Descartar marcos exteriores decorativos de página (> 92% del alto/ancho en bordes)
+        var vFiltered = vSegs.filter(function (s) {
+          var esMarco = (s.y1 - s.y0) > pageH * 0.92 && (s.x < pageW * 0.05 || s.x > pageW * 0.95);
+          return !esMarco;
+        });
+        var hFiltered = hSegs.filter(function (s) {
+          var esMarco = (s.x1 - s.x0) > pageW * 0.92 && (s.y < pageH * 0.05 || s.y > pageH * 0.95);
+          return !esMarco;
+        });
+        if (vFiltered.length >= 3) vSegs = vFiltered;
+        if (hFiltered.length >= 3) hSegs = hFiltered;
+
         var xs = cluster(vSegs.map(function (s) { return s.x; }), 4);
         var ys = cluster(hSegs.map(function (s) { return s.y; }), 4).sort(function (a, b) { return b - a; });
         if (xs.length < 3 || ys.length < 3) return null;
+        // Si hay celdas gigantes sin divisores horizontales (ej. > 220pt de alto con pocos renglones), ceder paso a agrupación por coordenadas
+        var tieneCeldaGigante = false;
+        for (var yr = 0; yr < ys.length - 1; yr++) {
+          if ((ys[yr] - ys[yr + 1]) > 220) { tieneCeldaGigante = true; break; }
+        }
+        if (tieneCeldaGigante && ys.length <= 4) return null;
+
         var minX = xs[0] - 4, maxX = xs[xs.length - 1] + 4, maxY = ys[0] + 4, minY = ys[ys.length - 1] - 4;
         var grid = [];
         for (var r = 0; r < ys.length - 1; r++) {
@@ -4079,17 +4259,23 @@
           for (var c = 0; c < xs.length - 1; c++) { if (x >= xs[c] - 3 && x <= xs[c + 1] + 3) { ci2 = c; break; } }
           if (ri >= 0 && ci2 >= 0) grid[ri][ci2].push({ x: it.transform[4], y: it.transform[5], s: it.str });
         });
-        var rowsOut = grid.map(function (rowArr) {
-          return rowArr.map(function (cellItems) {
-            if (!cellItems.length) return '';
-            cellItems.sort(function (a, b) { return (Math.abs(b.y - a.y) > 3) ? (b.y - a.y) : (a.x - b.x); });
-            var txt = '';
-            cellItems.forEach(function (it) {
-              txt += (txt && !txt.endsWith('-') ? ' ' : '') + it.s;
-            });
-            return limpiar(txt);
-          });
-        }).filter(function (r) { return r.some(Boolean); });
+        var rawRows = grid.filter(function (rowArr) {
+          return rowArr.some(function (cellItems) { return cellItems.length > 0; });
+        });
+        if (rawRows.length < 2) return null;
+        var headerRow = rawRows[0].map(function (cellItems) {
+          return unionInteligenteCelda(cellItems, { isDesc: false, isCode: false });
+        });
+        var rowsOut = [headerRow];
+        for (var ri2 = 1; ri2 < rawRows.length; ri2++) {
+          rowsOut.push(rawRows[ri2].map(function (cellItems, colIdx) {
+            var hTxt = String(headerRow[colIdx] || '');
+            var isDescCol = /DESCRIPCI|ESTUDIO|CONCEPTO|NOMBRE/i.test(hTxt);
+            var isCodeCol = /CPT|CODIGO|CLAVE|ID\b|RFC|FOLIO/i.test(hTxt);
+            return unionInteligenteCelda(cellItems, { isDesc: isDescCol, isCode: isCodeCol });
+          }));
+        }
+        rowsOut = colapsarColumnasFantasma(rowsOut);
         return rowsOut.length >= 2 ? rowsOut : null;
       }
 
@@ -4097,10 +4283,29 @@
         var page = await pdf.getPage(p);
         var tc = await page.getTextContent();
         var opList = await page.getOperatorList();
-        var lineas = agruparLineas(tc.items);
+        var itemsPdf = tc.items || [];
+        var rawTextLen = itemsPdf.map(function (i) { return i.str || ''; }).join('').trim().length;
+        var usadoOcr = false;
+
+        if (rawTextLen < 25 && window.Tesseract) {
+          if (onProgress) onProgress('Aplicando OCR de código abierto (página ' + p + ' de ' + pdf.numPages + ')…');
+          var ocrScale = 2.6;
+          var vp = page.getViewport({ scale: ocrScale });
+          var cvs = document.createElement('canvas');
+          cvs.width = Math.round(vp.width);
+          cvs.height = Math.round(vp.height);
+          await page.render({ canvasContext: cvs.getContext('2d'), viewport: vp }).promise;
+          limpiarCanvasOCR(cvs);
+          itemsPdf = await ocrCanvasToItems(cvs, ocrScale);
+          usadoOcr = true;
+        }
+
+        var lineas = agruparLineas(itemsPdf);
         lineas.forEach(function (ln) { paginas.push(ln.texto); });
-        var gridRows = extraerGridPdf(opList, tc.items);
-        if (gridRows) { tablasPdf.push(gridRows); continue; }
+        if (!usadoOcr) {
+          var gridRows = extraerGridPdf(opList, itemsPdf, page.view);
+          if (gridRows) { tablasPdf.push(gridRows); continue; }
+        }
 
         // Detectar inicio de tabla por encabezados
         var hIdx = -1;
@@ -4146,40 +4351,88 @@
             return hCells.length - 1;
           }
 
-          var tRows = [hCells.map(function (c) { return c.s; })];
+          var headersOut = hCells.map(function (c) { return c.s; });
+          var rawDataLines = [];
           var lastY = lineas[dataStart - 1].y;
           for (var di = dataStart; di < lineas.length; di++) {
             var ln = lineas[di];
-            if (/^(ATENTAMENTE|OBSERVACIONES|NOTA:|FIRMA)/i.test(ln.texto)) break;
-            if ((lastY - ln.y) > 45 && tRows.length > 1) break;
+            if (/^(ATENTAMENTE|OBSERVACIONES|NOTA:|FIRMA|TEL\.|DIRECCI[ÓO]N)/i.test(ln.texto)) break;
+            if ((lastY - ln.y) > 45 && rawDataLines.length > 0) break;
             lastY = ln.y;
-            var row = hCells.map(function () { return ''; });
+            var colBuckets = hCells.map(function () { return []; });
+            var rowTexts = hCells.map(function () { return ''; });
             ln.items.forEach(function (it) {
               var ci = colParaX((it.x + it.xEnd) / 2);
-              row[ci] = limpiar(row[ci] ? (row[ci] + (row[ci].endsWith('-') ? '' : ' ') + it.s) : it.s);
+              colBuckets[ci].push(it);
+              rowTexts[ci] = limpiar(rowTexts[ci] ? (rowTexts[ci] + (rowTexts[ci].endsWith('-') ? '' : ' ') + it.s) : it.s);
             });
-            var tieneCol0 = !!row[0];
-            var tieneImporte = /\$\s*\d|\d+\.\d{2}/.test(row[row.length - 1] || '');
-            var esContinuacion = !tieneCol0 && !tieneImporte && tRows.length > 1 && row.slice(1).some(Boolean);
-            // Caso especial: descripción arriba (ej. línea 1) y código+importe en la línea siguiente (centrados verticalmente)
-            if (tieneCol0 && tieneImporte && tRows.length > 1 && !tRows[tRows.length - 1][0] && !tRows[tRows.length - 1][row.length - 1]) {
-              var prevR = tRows[tRows.length - 1];
-              for (var ci3 = 0; ci3 < row.length; ci3++) {
-                if (row[ci3]) prevR[ci3] = limpiar(prevR[ci3] ? (row[ci3] + ' ' + prevR[ci3]) : row[ci3]);
-              }
-            } else if (esContinuacion) {
-              var prevRow = tRows[tRows.length - 1];
-              for (var ci2 = 0; ci2 < row.length; ci2++) {
-                if (row[ci2]) prevRow[ci2] = limpiar(prevRow[ci2] ? (prevRow[ci2] + ' ' + row[ci2]) : row[ci2]);
-              }
-            } else if (row.some(Boolean)) {
-              tRows.push(row);
-            }
+            if (!rowTexts.some(Boolean)) continue;
+            var tieneCol0 = !!rowTexts[0];
+            var tieneImporte = /\$\s*\d|\d+\.\d{2}/.test(rowTexts[rowTexts.length - 1] || '');
+            rawDataLines.push({ y: ln.y, colBuckets: colBuckets, isAnchor: tieneCol0 || tieneImporte });
           }
+
+          var tRows = [headersOut];
+          var anchorIndices = [];
+          rawDataLines.forEach(function (dl, idx) { if (dl.isAnchor) anchorIndices.push(idx); });
+
+          if (anchorIndices.length > 0) {
+            // Agrupar renglones de continuación al registro ancla más cercano en Y
+            var groups = anchorIndices.map(function () {
+              return hCells.map(function () { return []; });
+            });
+            rawDataLines.forEach(function (dl) {
+              var bestG = 0, bestDist = Infinity;
+              for (var gi = 0; gi < anchorIndices.length; gi++) {
+                var dY = Math.abs(rawDataLines[anchorIndices[gi]].y - dl.y);
+                if (dY < bestDist) { bestDist = dY; bestG = gi; }
+              }
+              for (var ci = 0; ci < hCells.length; ci++) {
+                if (dl.colBuckets[ci].length) {
+                  Array.prototype.push.apply(groups[bestG][ci], dl.colBuckets[ci]);
+                }
+              }
+            });
+            groups.forEach(function (gCols) {
+              var outRow = gCols.map(function (cellItems, colIdx) {
+                var hTxt = String(headersOut[colIdx] || '');
+                var isDescCol = /DESCRIPCI|ESTUDIO|CONCEPTO|NOMBRE/i.test(hTxt);
+                var isCodeCol = /CPT|CODIGO|CLAVE|ID\b|RFC|FOLIO/i.test(hTxt);
+                return unionInteligenteCelda(cellItems, { isDesc: isDescCol, isCode: isCodeCol });
+              });
+              if (outRow.some(Boolean)) tRows.push(outRow);
+            });
+          } else {
+            rawDataLines.forEach(function (dl) {
+              var outRow = dl.colBuckets.map(function (cellItems, colIdx) {
+                var hTxt = String(headersOut[colIdx] || '');
+                var isDescCol = /DESCRIPCI|ESTUDIO|CONCEPTO|NOMBRE/i.test(hTxt);
+                var isCodeCol = /CPT|CODIGO|CLAVE|ID\b|RFC|FOLIO/i.test(hTxt);
+                return unionInteligenteCelda(cellItems, { isDesc: isDescCol, isCode: isCodeCol });
+              });
+              if (outRow.some(Boolean)) tRows.push(outRow);
+            });
+          }
+          tRows = colapsarColumnasFantasma(tRows);
           if (tRows.length >= 2) tablasPdf.push(tRows);
         }
       }
-      return { texto: paginas.join('\n'), tablas: tablasPdf };
+
+      // Continuidad multipágina: consolidar tablas consecutivas del mismo ancho omitiendo encabezados repetidos
+      var tablasConsolidadas = [];
+      tablasPdf.forEach(function (t) {
+        if (!t || !t.length) return;
+        var prev = tablasConsolidadas.length ? tablasConsolidadas[tablasConsolidadas.length - 1] : null;
+        if (prev && prev[0].length === t[0].length) {
+          var hPrev = prev[0].join('|').toUpperCase();
+          var hCur = t[0].join('|').toUpperCase();
+          var startRow = (hPrev === hCur || esLineaHeader(t[0].join(' '))) ? 1 : 0;
+          for (var ri = startRow; ri < t.length; ri++) prev.push(t[ri]);
+        } else {
+          tablasConsolidadas.push(t);
+        }
+      });
+      return { texto: paginas.join('\n'), tablas: tablasConsolidadas };
     }
     if (ext === 'docx') {
       return await extraerTextoDocx(buf);
@@ -4201,7 +4454,42 @@
       });
       return { texto: partes.join('\n'), tablas: tablas };
     }
-    throw new Error('Formato no compatible. Sube un PDF, Excel (.xlsx, .xls, .csv) o Word (.docx).');
+    if (ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp' || ext === 'bmp') {
+      if (onProgress) onProgress('Aplicando OCR de código abierto a la imagen…');
+      var blobUrl = URL.createObjectURL(file);
+      try {
+        var imgEl = await new Promise(function (resolve, reject) {
+          var im = new Image();
+          im.onload = function () { resolve(im); };
+          im.onerror = function () { reject(new Error('No se pudo leer la imagen.')); };
+          im.src = blobUrl;
+        });
+        var scImg = imgEl.naturalWidth < 1400 ? Math.min(3, 1600 / Math.max(1, imgEl.naturalWidth)) : 1;
+        var cImg = document.createElement('canvas');
+        cImg.width = Math.round(imgEl.naturalWidth * scImg);
+        cImg.height = Math.round(imgEl.naturalHeight * scImg);
+        cImg.getContext('2d').drawImage(imgEl, 0, 0, cImg.width, cImg.height);
+        limpiarCanvasOCR(cImg);
+        var normScale = cImg.width / 612;
+        var ocrItems = await ocrCanvasToItems(cImg, normScale);
+        // Reutilizar el mismo extractor tabular por coordenadas
+        var byY = {};
+        ocrItems.forEach(function (it) {
+          var y = Math.round(it.transform[5] / 3) * 3;
+          var x = it.transform[4];
+          if (!byY[y]) byY[y] = [];
+          byY[y].push({ x: x, xEnd: x + it.width, s: it.str });
+        });
+        var lineasImg = Object.keys(byY).map(Number).sort(function (a, b) { return b - a; }).map(function (y) {
+          var arr = byY[y].sort(function (a, b) { return a.x - b.x; });
+          return { y: y, items: arr, texto: arr.map(function (i) { return i.s; }).join(' ') };
+        });
+        return { texto: lineasImg.map(function (l) { return l.texto; }).join('\n'), tablas: [] };
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+    }
+    throw new Error('Formato no compatible. Sube un PDF, imagen (.png, .jpg), Excel (.xlsx, .xls, .csv) o Word (.docx).');
   }
 
   var CARTERAS_CONOCIDAS = ['BANRURAL', 'INDEP', 'LYF', 'CNBV', 'BANCOMEXT', 'PEMEX', 'CFE', 'IMSS', 'ISSSTE', 'NAFIN', 'BANOBRAS', 'SHCP', 'SAT', 'FIRA', 'SAE'];
@@ -4278,46 +4566,232 @@
     return claves.slice(0, 200);
   }
 
+  function leerTablaBI(buf) {
+    if (!window.XLSX) throw new Error('No se cargó la librería de Excel.');
+    var wb = XLSX.read(buf, { type: 'array' });
+    var map = {};
+    var totalFilas = 0;
+    wb.SheetNames.forEach(function (shName) {
+      var rows = XLSX.utils.sheet_to_json(wb.Sheets[shName], { header: 1, defval: '' });
+      var hIdx = -1, cols = {};
+      var limite = Math.min(rows.length, 30);
+      for (var r = 0; r < limite; r++) {
+        var row = rows[r] || [];
+        var cMap = {};
+        row.forEach(function (cell, idx) {
+          var h = norm(cell);
+          if (!h) return;
+          if ((h.indexOf('CALLMED') >= 0 && (h.indexOf('COD') >= 0 || h.indexOf('CPT') >= 0 || h.indexOf('CLAVE') >= 0)) && cMap.cod_callmed == null) cMap.cod_callmed = idx;
+          else if (h.indexOf('CALLMED') >= 0 && h.indexOf('DESC') >= 0 && cMap.desc_callmed == null) cMap.desc_callmed = idx;
+          else if ((h.indexOf('PROV') >= 0) && (h.indexOf('COD') >= 0 || h.indexOf('CLAVE') >= 0) && cMap.cod_prov == null) cMap.cod_prov = idx;
+          else if (h.indexOf('PROV') >= 0 && h.indexOf('DESC') >= 0 && cMap.desc_prov == null) cMap.desc_prov = idx;
+          else if (h.indexOf('SUBTOTAL') >= 0 && cMap.subtotal == null) cMap.subtotal = idx;
+          else if ((h.indexOf('SERIVICIO') >= 0 || h.indexOf('SERVICIO') >= 0) && cMap.tipo == null) cMap.tipo = idx;
+        });
+        if (cMap.cod_callmed != null && (cMap.desc_prov != null || cMap.subtotal != null)) {
+          hIdx = r; cols = cMap; break;
+        }
+      }
+      if (hIdx < 0) return;
+      for (var i = hIdx + 1; i < rows.length; i++) {
+        var dr = rows[i] || [];
+        var rawCod = limpiar(dr[cols.cod_callmed]).toUpperCase();
+        if (!rawCod) continue;
+        var item = {
+          cod_callmed: rawCod,
+          desc_callmed: cols.desc_callmed != null ? limpiar(dr[cols.desc_callmed]) : '',
+          cod_prov: cols.cod_prov != null ? limpiar(dr[cols.cod_prov]) : '',
+          desc_prov: cols.desc_prov != null ? limpiar(dr[cols.desc_prov]) : '',
+          subtotal: cols.subtotal != null ? dr[cols.subtotal] : ''
+        };
+        splitCodigosApilados(rawCod).forEach(function (cod) {
+          var k = norm(cod);
+          if (k && !map[k]) { map[k] = item; totalFilas++; }
+        });
+      }
+    });
+    return { map: map, total: totalFilas };
+  }
+
+  function formatoMonedaBI(v) {
+    if (v === '' || v == null) return '—';
+    var n = typeof v === 'number' ? v : Number(String(v).replace(/[$,\s]/g, ''));
+    if (!isFinite(n)) return esc(String(v));
+    return '$' + n.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function abrirIdbOneDrive() {
+    return new Promise(function (resolve, reject) {
+      if (!window.indexedDB) { reject(new Error('IndexedDB no disponible')); return; }
+      var req = indexedDB.open('agr-onedrive', 1);
+      req.onupgradeneeded = function () { req.result.createObjectStore('handles'); };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error); };
+    });
+  }
+  async function guardarHandleOneDrive(handle) {
+    try {
+      var db = await abrirIdbOneDrive();
+      var tx = db.transaction('handles', 'readwrite');
+      tx.objectStore('handles').put(handle, 'carteraDir');
+    } catch (e) {}
+  }
+  async function leerHandleOneDrive() {
+    try {
+      var db = await abrirIdbOneDrive();
+      return await new Promise(function (resolve) {
+        var tx = db.transaction('handles', 'readonly');
+        var rq = tx.objectStore('handles').get('carteraDir');
+        rq.onsuccess = function () { resolve(rq.result || null); };
+        rq.onerror = function () { resolve(null); };
+      });
+    } catch (e) { return null; }
+  }
+
   function iniciarCarta() {
     var wrap = $('#carta-wrap');
     if (!wrap) return;
     wrap.innerHTML =
-      '<div class="dropzone" id="carta-drop" tabindex="0" role="button" aria-label="Subir Carta de Agregado">' +
+      '<div class="toolbar" style="align-items:end;margin-bottom:14px">' +
+        '<div style="min-width:280px;flex:1;max-width:440px">' +
+          '<label class="label">1. Selecciona el proveedor <span class="req">*</span></label>' +
+          '<div class="combo" id="carta-prov-sel"></div>' +
+        '</div>' +
+        '<div class="row" style="gap:8px">' +
+          (window.showDirectoryPicker ? '<button type="button" class="btn-ghost btn-sm" id="carta-od-btn">Carpeta Cartera (OneDrive)</button>' : '') +
+          '<button type="button" class="btn-ghost btn-sm" id="carta-bi-btn">' + icon('i-upload') + 'Subir archivo BI (.xlsx)</button>' +
+          '<input type="file" id="carta-bi-file" accept=".xlsx,.xls,.xlsm,.csv" hidden />' +
+        '</div>' +
+      '</div>' +
+      '<div id="carta-bi-status" class="notice info" style="margin-bottom:12px" hidden></div>' +
+      '<div class="dropzone" id="carta-drop" tabindex="0" role="button" aria-label="Subir Carta de Agregado" style="opacity:.45;pointer-events:none">' +
         icon('i-upload') +
-        '<b>Haz clic o arrastra aquí tu Carta de Agregado (PDF, Excel o Word .docx)</b>' +
-        '<span>Extrae automáticamente las claves del texto, tablas o listados para identificar registros, descargar la tabla y cerrar los ya atendidos.</span>' +
-        '<input type="file" id="carta-file" accept=".pdf,.xlsx,.xls,.csv,.docx" hidden />' +
+        '<b id="carta-drop-title">Primero selecciona un proveedor arriba para habilitar la carga de la carta</b>' +
+        '<span>Acepta PDF, Excel (.xlsx, .xls, .csv) o Word (.docx) para identificar las claves de ese proveedor y validar contra el archivo BI.</span>' +
+        '<input type="file" id="carta-file" accept=".pdf,.xlsx,.xls,.csv,.docx,.png,.jpg,.jpeg,.webp" hidden />' +
       '</div>' +
       '<div id="carta-res" class="mt-16" hidden></div>';
 
-    var st = { nombre: '', meta: {}, tablas: [], claves: [], registros: [], provSel: '', seleccionados: {}, formatoDesc: 'xlsx', guardando: false };
-    var inp = $('#carta-file', wrap), drop = $('#carta-drop', wrap), resBox = $('#carta-res', wrap);
+    var st = { provId: null, nombre: '', meta: {}, tablas: [], claves: [], registros: [], seleccionados: {}, biNombre: '', biMap: null, biTotal: 0, dirHandle: null, guardando: false };
+    var inp = $('#carta-file', wrap), drop = $('#carta-drop', wrap), resBox = $('#carta-res', wrap), dropTitle = $('#carta-drop-title', wrap);
+    var biInp = $('#carta-bi-file', wrap), biStatus = $('#carta-bi-status', wrap);
 
-    drop.addEventListener('click', function () { if (!st.guardando) inp.click(); });
-    drop.addEventListener('keydown', function (e) { if ((e.key === 'Enter' || e.key === ' ') && !st.guardando) { e.preventDefault(); inp.click(); } });
-    drop.addEventListener('dragover', function (e) { e.preventDefault(); drop.classList.add('is-drag'); });
+    function pintarEstadoBI() {
+      if (!st.biMap && !st.dirHandle) { biStatus.hidden = true; return; }
+      biStatus.hidden = false;
+      var partes = [];
+      if (st.dirHandle) partes.push('Carpeta conectada: <b>' + esc(st.dirHandle.name) + '</b>');
+      if (st.biMap) partes.push('Soporte BI cargado: <b>' + esc(st.biNombre) + '</b> (' + st.biTotal + ' claves)');
+      else if (st.dirHandle) partes.push('<span class="muted">Sin archivo BI* en esta carpeta</span>');
+      biStatus.innerHTML = icon('i-info') + '<span>' + partes.join(' · ') + '</span>';
+    }
+
+    async function cargarBIDesdeCarpeta(dirHandle) {
+      if (!dirHandle) return;
+      try {
+        for await (var entry of dirHandle.values()) {
+          if (entry.kind === 'file' && /^BI/i.test(entry.name) && /\.(xlsx|xls|xlsm|csv)$/i.test(entry.name)) {
+            var file = await entry.getFile();
+            var res = leerTablaBI(await file.arrayBuffer());
+            st.biNombre = file.name;
+            st.biMap = res.map;
+            st.biTotal = res.total;
+            pintarEstadoBI();
+            if (st.registros.length) pintarCarta();
+            return;
+          }
+        }
+        pintarEstadoBI();
+      } catch (e) {}
+    }
+
+    leerHandleOneDrive().then(async function (h) {
+      if (!h) return;
+      try {
+        if ((await h.queryPermission({ mode: 'read' })) === 'granted') {
+          st.dirHandle = h;
+          await cargarBIDesdeCarpeta(h);
+        }
+      } catch (e) {}
+    });
+
+    var odBtn = $('#carta-od-btn', wrap);
+    if (odBtn) odBtn.addEventListener('click', async function () {
+      try {
+        var h = await window.showDirectoryPicker({ mode: 'readwrite' });
+        st.dirHandle = h;
+        await guardarHandleOneDrive(h);
+        await cargarBIDesdeCarpeta(h);
+        toast('ok', 'Carpeta conectada', h.name + (st.biMap ? ' · BI cargado' : ''));
+      } catch (e) {
+        if (e && e.name !== 'AbortError') toast('bad', 'No se pudo abrir la carpeta', mensajeError(e));
+      }
+    });
+
+    $('#carta-bi-btn', wrap).addEventListener('click', function () { biInp.click(); });
+    biInp.addEventListener('change', async function () {
+      var f = biInp.files && biInp.files[0];
+      biInp.value = '';
+      if (!f) return;
+      try {
+        var res = leerTablaBI(await f.arrayBuffer());
+        if (!res.total) throw new Error('No se encontró la tabla BI (CODIGO CALLMED, DESCRIPCION PROVEEDOR, SUBTOTAL) en las primeras 30 filas.');
+        st.biNombre = f.name;
+        st.biMap = res.map;
+        st.biTotal = res.total;
+        pintarEstadoBI();
+        toast('ok', 'Archivo BI cargado', f.name + ' · ' + res.total + ' claves');
+        if (st.registros.length) pintarCarta();
+      } catch (err) {
+        toast('bad', 'No se pudo leer el archivo BI', mensajeError(err));
+      }
+    });
+
+    Combo($('#carta-prov-sel', wrap), {
+      catalog: 'proveedores',
+      emptyLabel: 'Selecciona un proveedor…',
+      onChange: function (v) {
+        st.provId = v;
+        var hab = !!v;
+        drop.style.opacity = hab ? '' : '.45';
+        drop.style.pointerEvents = hab ? '' : 'none';
+        dropTitle.textContent = hab
+          ? '2. Haz clic o arrastra aquí la Carta de Agregado (PDF, Excel o Word .docx)'
+          : 'Primero selecciona un proveedor arriba para habilitar la carga de la carta';
+        if (st.registros.length || !resBox.hidden) {
+          st.registros = []; st.seleccionados = {}; resBox.hidden = true; resBox.innerHTML = '';
+        }
+      }
+    });
+
+    drop.addEventListener('click', function () { if (st.provId && !st.guardando) inp.click(); });
+    drop.addEventListener('keydown', function (e) { if (st.provId && (e.key === 'Enter' || e.key === ' ') && !st.guardando) { e.preventDefault(); inp.click(); } });
+    drop.addEventListener('dragover', function (e) { if (!st.provId) return; e.preventDefault(); drop.classList.add('is-drag'); });
     drop.addEventListener('dragleave', function () { drop.classList.remove('is-drag'); });
     drop.addEventListener('drop', function (e) {
       e.preventDefault(); drop.classList.remove('is-drag');
-      if (!st.guardando && e.dataTransfer.files && e.dataTransfer.files[0]) procesarCarta(e.dataTransfer.files[0]);
+      if (st.provId && !st.guardando && e.dataTransfer.files && e.dataTransfer.files[0]) procesarCarta(e.dataTransfer.files[0]);
     });
     inp.addEventListener('change', function () {
-      if (inp.files && inp.files[0]) procesarCarta(inp.files[0]);
+      if (st.provId && inp.files && inp.files[0]) procesarCarta(inp.files[0]);
       inp.value = '';
     });
 
     async function procesarCarta(file) {
+      if (!st.provId) { toast('bad', 'Falta proveedor', 'Primero selecciona un proveedor.'); return; }
       st.nombre = file.name;
       st.meta = {};
       st.tablas = [];
       st.claves = [];
       st.registros = [];
-      st.provSel = '';
       st.seleccionados = {};
       resBox.hidden = false;
-      resBox.innerHTML = '<div class="notice info"><span class="spinner" style="width:14px;height:14px"></span><span>Leyendo <b>' + esc(file.name) + '</b> e identificando claves…</span></div>';
+      resBox.innerHTML = '<div class="notice info"><span class="spinner" style="width:14px;height:14px"></span><span id="carta-prog">Leyendo <b>' + esc(file.name) + '</b> para <b>' + esc(nombreDe('proveedores', st.provId)) + '</b>…</span></div>';
       try {
-        var cont = await extraerContenidoCarta(file);
+        var cont = await extraerContenidoCarta(file, function (msg) {
+          var pEl = $('#carta-prog', resBox);
+          if (pEl) pEl.textContent = msg;
+        });
         st.meta = extraerMetaCarta(cont.texto, file.name);
         st.tablas = cont.tablas || [];
         st.claves = extraerClavesCarta(cont.texto, st.tablas);
@@ -4337,19 +4811,13 @@
           var r = await sb.from('v_agregados')
             .select('id,anio_surtido,mes_surtido,cliente,proveedor,contrarrecibo,id_ticket,nur,cpt,descripcion,tipo_servicio,fecha_solicitud,fecha_carga,estatus,estatus_operaciones')
             .eq('eliminado', false)
+            .eq('proveedor_id', st.provId)
             .or(orExpr)
             .order('fecha_solicitud', { ascending: false });
           if (r.error) throw r.error;
           (r.data || []).forEach(function (row) { porId[row.id] = row; });
         }
         st.registros = Object.keys(porId).map(function (id) { return porId[id]; });
-        var provs = Array.from(new Set(st.registros.map(function (x) { return x.proveedor; })));
-        if (provs.length === 1) {
-          st.provSel = provs[0];
-        } else if (st.meta.proveedor) {
-          var simP = similaresCatalogo('proveedores', st.meta.proveedor)[0];
-          if (simP && provs.indexOf(simP.nombre) >= 0) st.provSel = simP.nombre;
-        }
         pintarCarta();
       } catch (e) {
         resBox.innerHTML = '<div class="notice bad">' + icon('i-alert') + '<span><b>No se pudo procesar la carta.</b> ' + esc(e.message || e) + '</span></div>';
@@ -4380,10 +4848,7 @@
     }
 
     function pintarCarta() {
-      var conteoProv = {};
-      st.registros.forEach(function (r) { conteoProv[r.proveedor] = (conteoProv[r.proveedor] || 0) + 1; });
-      var provs = Object.keys(conteoProv).sort();
-      var visibles = st.provSel ? st.registros.filter(function (r) { return r.proveedor === st.provSel; }) : st.registros;
+      var visibles = st.registros;
       var pendientesVis = visibles.filter(function (r) { return r.estatus !== ESTATUS.CARG; });
       var marcados = visibles.filter(function (r) { return !!st.seleccionados[r.id]; });
       var todosMarcados = pendientesVis.length > 0 && pendientesVis.every(function (r) { return !!st.seleccionados[r.id]; });
@@ -4406,8 +4871,29 @@
         '</div>' +
         (metaItems.length ? '<div class="notice info mt-12">' + icon('i-info') + '<span>' + metaItems.join(' · ') + '</span></div>' : '');
 
+      function renderPreviewTablaCarta() {
+        if (!st.tablas || !st.tablas.length || !st.tablas[0].length) return '';
+        var tbl = st.tablas[0];
+        var hdr = tbl[0] || [];
+        var maxPreview = 200;
+        var bodyRows = tbl.slice(1, maxPreview + 1);
+        return '<details class="mt-12">' +
+          '<summary class="linkish" style="cursor:pointer;font-weight:600">Ver tabla extraída del archivo (' + Math.max(0, tbl.length - 1) + ' filas de datos)</summary>' +
+          '<div class="table-wrap mt-8" style="max-height:320px;overflow:auto"><table class="grid"><thead><tr>' +
+            hdr.map(function (h) { return '<th>' + esc(h || '—') + '</th>'; }).join('') +
+          '</tr></thead><tbody>' +
+            bodyRows.map(function (r) {
+              return '<tr>' + hdr.map(function (_, ci) {
+                return '<td>' + esc(r[ci] || '') + '</td>';
+              }).join('') + '</tr>';
+            }).join('') +
+          '</tbody></table></div>' +
+          (tbl.length - 1 > maxPreview ? '<div class="muted mt-4" style="font-size:12px">Mostrando las primeras ' + maxPreview + ' filas de ' + (tbl.length - 1) + '.</div>' : '') +
+        '</details>';
+      }
+
       if (!st.registros.length) {
-        html += '<div class="notice warn mt-12">' + icon('i-info') + '<span>No coincidieron registros activos en Supabase con las claves del documento.</span></div>';
+        html += '<div class="notice warn mt-12">' + icon('i-info') + '<span>No coincidieron registros activos en Supabase con las claves del documento.</span></div>' + renderPreviewTablaCarta();
         resBox.innerHTML = html;
         $('#carta-limpiar', resBox).addEventListener('click', function () { st.registros = []; st.seleccionados = {}; resBox.hidden = true; resBox.innerHTML = ''; });
         return;
@@ -4415,12 +4901,6 @@
 
       html +=
         '<div class="toolbar mt-12">' +
-          '<div><label class="label" for="carta-prov">Proveedor</label>' +
-            '<select id="carta-prov" class="field" style="min-width:260px">' +
-              '<option value="">Todos los proveedores (' + st.registros.length + ')</option>' +
-              provs.map(function (p) { return '<option value="' + esc(p) + '"' + (st.provSel === p ? ' selected' : '') + '>' + esc(p) + ' (' + conteoProv[p] + ')</option>'; }).join('') +
-            '</select>' +
-          '</div>' +
           '<div><label class="label">Fecha de carga (para cerrar)</label><div class="date" id="carta-fc"></div></div>' +
           '<div><label class="label" for="carta-tk">ID Ticket (opcional)</label><input id="carta-tk" class="field mono" placeholder="Asignar ticket" style="max-width:170px" /></div>' +
           '<span class="spacer"></span>' +
@@ -4428,31 +4908,40 @@
         '</div>' +
         '<div class="table-wrap mt-12" style="max-height:420px;overflow:auto"><table class="grid"><thead><tr>' +
           '<th style="width:40px;text-align:center"><input type="checkbox" id="carta-all" title="Marcar pendientes visibles"' + (todosMarcados ? ' checked' : '') + ' /></th>' +
-          '<th>ID Ticket</th><th>NUR</th><th>CPT</th><th>Descripción</th><th>Proveedor</th><th>Contrarrecibo</th><th>F. Solicitud</th><th>Estatus</th>' +
+          '<th>ID Ticket</th><th>NUR</th><th>CPT</th><th>Descripción</th>' +
+          (st.biMap ? '<th>CPT Callmed (BI)</th><th>Descripción Proveedor (BI)</th><th>Subtotal (BI)</th>' : '') +
+          '<th>Proveedor</th><th>Contrarrecibo</th><th>F. Solicitud</th><th>Estatus</th>' +
         '</tr></thead><tbody>' +
         visibles.map(function (r) {
           var cerrado = r.estatus === ESTATUS.CARG;
           var chk = '<input type="checkbox" data-carta-chk="' + r.id + '"' + (st.seleccionados[r.id] ? ' checked' : '') + ' />';
+          var bi = st.biMap ? st.biMap[norm(r.cpt)] : null;
+          var biCols = st.biMap
+            ? (bi
+              ? '<td class="mono">' + esc(bi.cod_callmed) + '</td><td>' + esc(bi.desc_prov || '—') + '</td><td class="num">' + formatoMonedaBI(bi.subtotal) + '</td>'
+              : '<td colspan="3" class="muted">No encontrado en BI</td>')
+            : '';
           return '<tr class="' + (st.seleccionados[r.id] ? 'is-selected' : '') + '">' +
             '<td style="text-align:center">' + chk + '</td>' +
             '<td class="mono">' + esc(r.id_ticket || '—') + '</td>' +
             '<td class="mono">' + esc(r.nur) + '</td>' +
             '<td class="mono">' + esc(r.cpt) + '</td>' +
             '<td>' + esc(r.descripcion) + '</td>' +
+            biCols +
             '<td>' + esc(r.proveedor) + '</td>' +
             '<td class="mono">' + esc(r.contrarrecibo || '—') + '</td>' +
             '<td class="num">' + isoADMY(r.fecha_solicitud) + '</td>' +
             '<td>' + badgeEstatus(r.estatus) + (cerrado && r.fecha_carga ? ' <span class="muted" style="font-size:11.5px">' + isoADMY(r.fecha_carga) + '</span>' : '') + '</td>' +
           '</tr>';
         }).join('') +
-        '</tbody></table></div>';
+        '</tbody></table></div>' +
+        renderPreviewTablaCarta();
 
       var oldW = $('.table-wrap', resBox), sTop = oldW ? oldW.scrollTop : 0;
       resBox.innerHTML = html;
       var newW = $('.table-wrap', resBox); if (newW) newW.scrollTop = sTop;
 
       var fCarga = DateInput($('#carta-fc', resBox), { value: hoyISO() });
-      $('#carta-prov', resBox).addEventListener('change', function () { st.provSel = this.value; pintarCarta(); });
       $('#carta-limpiar', resBox).addEventListener('click', function () { st.registros = []; st.seleccionados = {}; resBox.hidden = true; resBox.innerHTML = ''; });
       var chkAll = $('#carta-all', resBox);
       if (chkAll) chkAll.addEventListener('change', function () {
